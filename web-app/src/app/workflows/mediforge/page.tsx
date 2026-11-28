@@ -2,6 +2,8 @@
 
 import {
   ArrowClockwiseIcon,
+  CheckCircleIcon,
+  FilePdfIcon,
   MicrophoneIcon,
   PaperPlaneRightIcon,
   PhoneCallIcon,
@@ -10,7 +12,7 @@ import {
   WhatsappLogoIcon,
   XIcon,
 } from "@phosphor-icons/react/dist/ssr";
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 
 import { useConfirm } from "@/components/confirm-provider";
@@ -24,6 +26,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Input, Label, Select } from "@/components/ui/input";
+import { useBrowserVoice } from "@/lib/use-browser-voice";
 
 interface Appointment {
   id: number;
@@ -43,23 +46,89 @@ interface Doctor {
 }
 
 interface VapiInstance {
-  start: (assistantId: string) => Promise<void>;
+  start: (assistantId: string) => Promise<unknown>;
   stop: () => void;
-  on: (event: string, callback: () => void) => void;
+  on: (event: string, callback: (payload?: unknown) => void) => void;
 }
+interface BookingChange {
+  action: "booked" | "rescheduled" | "cancelled";
+  patient: string;
+  doctor: string;
+  date: string;
+  time: string;
+  slip_url: string | null;
+  whatsapp_sent: boolean;
+}
+interface ChatMessage {
+  role: "ai" | "user";
+  text: string;
+  booking?: BookingChange;
+}
+type Connection = "connecting" | "waking" | "online" | "offline" | "database";
 
 const API = process.env.NEXT_PUBLIC_API_URL;
+const VAPI_PUBLIC_KEY = process.env.NEXT_PUBLIC_VAPI_PUBLIC_KEY;
+const VAPI_ASSISTANT_ID = process.env.NEXT_PUBLIC_VAPI_ASSISTANT_ID;
+// A sleeping free-tier server can take over a minute to answer its first request.
+const SLOW_AFTER_MS = 4000;
+const REQUEST_TIMEOUT_MS = 120000;
+const RETRY_MS = 5000;
+const AUTO_REFRESH_MS = 20000;
+const STATUSES = ["Scheduled", "Confirmed", "Checked-In", "In-Clinic", "Completed", "Cancelled"];
+const STATUS_LABELS: Record<string, string> = {
+  Scheduled: "Scheduled (upcoming)",
+  Confirmed: "Confirmed",
+  "Checked-In": "Checked-in (waiting area)",
+  "In-Clinic": "In clinic",
+  Completed: "Completed (done)",
+  Cancelled: "Cancelled (no show)",
+};
+const CONNECTION_TEXT: Record<Connection, { label: string; dot: string }> = {
+  connecting: { label: "Connecting to the server...", dot: "bg-ink-subtle" },
+  waking: { label: "Waking up the server. This can take about a minute.", dot: "bg-warning animate-pulse" },
+  online: { label: "AI and database online", dot: "bg-success" },
+  offline: { label: "Server unreachable. Retrying...", dot: "bg-danger" },
+  database: { label: "Server is up, but the database is not answering. Retrying...", dot: "bg-danger" },
+};
+const isDown = (connection: Connection) => connection === "offline" || connection === "database";
+// Bottom right belongs to the chat launcher, so this page shows its notices up top.
+const TOAST = { position: "top-center" as const };
 const HOURS = [
   "09:00 AM", "09:30 AM", "10:00 AM", "10:30 AM", "11:00 AM", "11:30 AM",
   "12:00 PM", "12:30 PM", "01:00 PM", "01:30 PM", "02:00 PM", "02:30 PM",
   "03:00 PM", "03:30 PM", "04:00 PM", "04:30 PM", "05:00 PM",
 ];
 
+const toDateString = (d: Date) =>
+  `${d.getFullYear()}-${(d.getMonth() + 1).toString().padStart(2, "0")}-${d.getDate().toString().padStart(2, "0")}`;
+
+// Built from parts so a YYYY-MM-DD value means that day in the local timezone.
+const fromDateString = (value: string) => {
+  const [year, month, day] = value.split("-").map(Number);
+  return new Date(year, month - 1, day);
+};
+
+/** Pulls a readable sentence out of the nested error objects the voice SDK emits. */
+function voiceErrorMessage(payload: unknown, depth = 0): string {
+  if (typeof payload === "string") return payload;
+  if (Array.isArray(payload)) return payload.map((item) => voiceErrorMessage(item, depth + 1)).join(" ").trim();
+  if (!payload || typeof payload !== "object" || depth > 4) return "";
+  const record = payload as Record<string, unknown>;
+  // "message" first: the "error" field is often just a label such as "Bad Request".
+  for (const key of ["message", "errorMsg", "msg", "error"]) {
+    const found = voiceErrorMessage(record[key], depth + 1);
+    if (found) return found;
+  }
+  return "";
+}
+
 export default function MediForgeDashboard() {
   const confirm = useConfirm();
   const [appointments, setAppointments] = useState<Appointment[]>([]);
   const [doctors, setDoctors] = useState<Doctor[]>([]);
   const [isLoading, setIsLoading] = useState(true);
+  const [connection, setConnection] = useState<Connection>("connecting");
+  const [hasData, setHasData] = useState(false);
 
   const [selectedDate, setSelectedDate] = useState(new Date());
   const [filterDoctor, setFilterDoctor] = useState("All");
@@ -68,7 +137,7 @@ export default function MediForgeDashboard() {
   const [isSimulatorOpen, setIsSimulatorOpen] = useState(false);
   const [activeTab, setActiveTab] = useState<"chat" | "whatsapp" | "voice">("chat");
 
-  const [messages, setMessages] = useState<{ role: "ai" | "user"; text: string }[]>([
+  const [messages, setMessages] = useState<ChatMessage[]>([
     {
       role: "ai",
       text: "Hello! I am the MediForge AI Receptionist. I can check schedules and book appointments. How can I help?",
@@ -84,7 +153,13 @@ export default function MediForgeDashboard() {
   const [chatSessionId, setChatSessionId] = useState("");
 
   const [callStatus, setCallStatus] = useState<"inactive" | "connecting" | "active">("inactive");
+  const [voiceNote, setVoiceNote] = useState("");
+  const [voiceBooking, setVoiceBooking] = useState<BookingChange>();
   const vapiRef = useRef<VapiInstance | null>(null);
+  const vapiBroken = useRef(false);
+  const chatInputRef = useRef<HTMLInputElement>(null);
+  const latestRequest = useRef(0);
+  const pendingRequests = useRef(0);
 
   useEffect(() => {
     if (activeTab === "chat") messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
@@ -96,8 +171,16 @@ export default function MediForgeDashboard() {
   }, []);
 
   useEffect(() => {
-    setChatSessionId(crypto.randomUUID());
+    // randomUUID only exists on https and localhost, not on a LAN address.
+    setChatSessionId(
+      crypto.randomUUID?.() ?? `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`
+    );
   }, []);
+
+  // Ready to type as soon as the chat opens and again after every reply.
+  useEffect(() => {
+    if (isSimulatorOpen && activeTab === "chat" && !isTyping) chatInputRef.current?.focus();
+  }, [isSimulatorOpen, activeTab, isTyping]);
 
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [editingId, setEditingId] = useState<number | null>(null);
@@ -112,26 +195,63 @@ export default function MediForgeDashboard() {
   });
   const [isSubmitting, setIsSubmitting] = useState(false);
 
-  const fetchData = async () => {
-    setIsLoading(true);
+  const fetchData = useCallback(async () => {
+    // Only the newest request may update the screen, so a slow one cannot undo it.
+    const request = ++latestRequest.current;
+    pendingRequests.current += 1;
+    const slow = setTimeout(
+      () => setConnection((current) => (current === "online" ? current : "waking")),
+      SLOW_AFTER_MS
+    );
     try {
+      const options = { cache: "no-store" as const, signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) };
       const [aptRes, docRes] = await Promise.all([
-        fetch(`${API}/api/mediforge/appointments`, { cache: "no-store" }),
-        fetch(`${API}/api/mediforge/doctors`, { cache: "no-store" }),
+        fetch(`${API}/api/mediforge/appointments`, options),
+        fetch(`${API}/api/mediforge/doctors`, options),
       ]);
-      if (aptRes.ok) setAppointments(await aptRes.json());
-      if (docRes.ok) setDoctors(await docRes.json());
+      const ok = aptRes.ok && docRes.ok;
+      const [apts, docs] = ok ? await Promise.all([aptRes.json(), docRes.json()]) : [null, null];
+      if (request !== latestRequest.current) return;
+      if (!ok) {
+        setConnection(aptRes.status === 503 || docRes.status === 503 ? "database" : "offline");
+        return;
+      }
+      setAppointments(apts);
+      setDoctors(docs);
+      setHasData(true);
+      setConnection("online");
     } catch (error) {
-      console.error("Fetch error:", error);
-      toast.error("Couldn't reach the backend. Is ai-engine running?");
+      console.warn("Fetch error:", error);
+      if (request === latestRequest.current) setConnection("offline");
     } finally {
-      setIsLoading(false);
+      clearTimeout(slow);
+      pendingRequests.current -= 1;
+      if (request === latestRequest.current) setIsLoading(false);
     }
+  }, []);
+
+  const refresh = () => {
+    setIsLoading(true);
+    fetchData();
   };
 
+  // Keeps the schedule live so WhatsApp and phone bookings appear on their own,
+  // and retries sooner while the server cannot be reached.
   useEffect(() => {
-    fetchData();
-  }, []);
+    let timer: ReturnType<typeof setTimeout>;
+    let cancelled = false;
+    const wait = isDown(connection) ? RETRY_MS : AUTO_REFRESH_MS;
+    const tick = async () => {
+      if (!document.hidden && pendingRequests.current === 0) await fetchData();
+      if (!cancelled) timer = setTimeout(tick, wait);
+    };
+    if (connection === "connecting") tick();
+    else timer = setTimeout(tick, wait);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [connection, fetchData]);
 
   const isPastSlot = (dateStr: string, timeStr: string) => {
     const [year, month, day] = dateStr.split("-");
@@ -144,21 +264,21 @@ export default function MediForgeDashboard() {
     return new Date(parseInt(year), parseInt(month) - 1, parseInt(day), hours, minutes) < currentTime;
   };
 
-  const getFormDateString = (d: Date) =>
-    `${d.getFullYear()}-${(d.getMonth() + 1).toString().padStart(2, "0")}-${d.getDate().toString().padStart(2, "0")}`;
-
   const displayedAppointments = appointments.filter(
-    (apt) => apt.date === getFormDateString(selectedDate) && (filterDoctor === "All" || apt.doctor === filterDoctor)
+    (apt) => apt.date === toDateString(selectedDate) && (filterDoctor === "All" || apt.doctor === filterDoctor)
   );
 
   const openNewBooking = (timeString: string) => {
-    if (doctors.length === 0) return;
+    if (doctors.length === 0) {
+      toast.error("The doctor list is still loading.", TOAST);
+      return;
+    }
     setEditingId(null);
     setFormData({
       patient_name: "",
       patient_phone: "",
       doctor_id: doctors[0].id.toString(),
-      date: getFormDateString(selectedDate),
+      date: toDateString(selectedDate),
       time: timeString,
       status: "Scheduled",
       notes: "",
@@ -170,12 +290,12 @@ export default function MediForgeDashboard() {
     setEditingId(apt.id);
     setFormData({
       patient_name: apt.patient,
-      patient_phone: apt.phone,
+      patient_phone: apt.phone ?? "",
       doctor_id: apt.doctor_id.toString(),
       date: apt.date,
       time: apt.time,
       status: apt.status,
-      notes: apt.notes,
+      notes: apt.notes ?? "",
     });
     setIsModalOpen(true);
   };
@@ -192,7 +312,7 @@ export default function MediForgeDashboard() {
         a.id !== editingId
     );
     if (slotBookings.length >= 2) {
-      toast.error("Capacity limit: this doctor already has 2 patients booked for this slot.");
+      toast.error("Capacity limit: this doctor already has 2 patients booked for this slot.", TOAST);
       setIsSubmitting(false);
       return;
     }
@@ -210,14 +330,14 @@ export default function MediForgeDashboard() {
       const data = await res.json();
       if (data.status === "success") {
         setIsModalOpen(false);
-        toast.success(editingId ? "Booking updated." : "Booking confirmed.");
+        toast.success(editingId ? "Booking updated." : "Booking confirmed.", TOAST);
         fetchData();
       } else {
-        toast.error(data.message || "Couldn't save this booking.");
+        toast.error(data.message || "Couldn't save this booking.", TOAST);
       }
     } catch (error) {
       console.error(error);
-      toast.error("Couldn't reach the backend.");
+      toast.error("Couldn't reach the server. Please try again.", TOAST);
     } finally {
       setIsSubmitting(false);
     }
@@ -238,75 +358,154 @@ export default function MediForgeDashboard() {
       const data = await res.json();
       if (data.status === "success") {
         setIsModalOpen(false);
-        toast.success("Appointment removed.");
+        toast.success("Appointment removed.", TOAST);
         fetchData();
       } else {
-        toast.error(data.message || "Couldn't remove this appointment.");
+        toast.error(data.message || "Couldn't remove this appointment.", TOAST);
       }
     } catch (error) {
       console.error(error);
-      toast.error("Couldn't reach the backend.");
+      toast.error("Couldn't reach the server. Please try again.", TOAST);
     } finally {
       setIsSubmitting(false);
     }
   };
 
-  const handleSendMessage = async () => {
-    if (!inputText.trim()) return;
-    setMessages((prev) => [...prev, { role: "user", text: inputText }]);
-    const userMsg = inputText;
+  // Shared by the typed chat and the browser voice call: one conversation, one transcript.
+  const sendToReceptionist = useCallback(
+    async (message: string, channel: "web" | "voice"): Promise<string> => {
+      setMessages((prev) => [...prev, { role: "user", text: message }]);
+      setIsTyping(true);
+      try {
+        const res = await fetch(`${API}/api/mediforge/chat`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ message, session_id: chatSessionId, channel }),
+          signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+        });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const data: { reply?: string; appointments_changed?: boolean; booking?: BookingChange | null } =
+          await res.json();
+        if (!data.reply) throw new Error("The server sent no reply.");
+        const reply = data.reply;
+        const booking = data.booking ?? undefined;
+        setMessages((prev) => [...prev, { role: "ai", text: reply, booking }]);
+        if (channel === "voice" && booking) setVoiceBooking(booking);
+        if (data.appointments_changed) {
+          if (booking) {
+            // Bring the change into view on the schedule behind the chat.
+            setSelectedDate(fromDateString(booking.date));
+            setFilterDoctor("All");
+            toast.success(`Appointment ${booking.action}: ${booking.patient}, ${booking.time}.`, TOAST);
+          }
+          fetchData();
+        }
+        return reply;
+      } catch (error) {
+        console.warn("Chat error:", error);
+        const apology = "I could not reach the server. Please send that again in a moment.";
+        setMessages((prev) => [...prev, { role: "ai", text: apology }]);
+        return apology;
+      } finally {
+        setIsTyping(false);
+      }
+    },
+    [chatSessionId, fetchData]
+  );
+
+  const handleSendMessage = () => {
+    const message = inputText.trim();
+    if (!message || isTyping || !chatSessionId) return;
     setInputText("");
-    setIsTyping(true);
-    try {
-      const res = await fetch(`${API}/api/mediforge/chat`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ message: userMsg, session_id: chatSessionId }),
-      });
-      const data = await res.json();
-      setMessages((prev) => [...prev, { role: "ai", text: data.reply }]);
-      if (data.reply.includes("SUCCESS")) fetchData();
-    } catch (error) {
-      console.error(error);
-      setMessages((prev) => [
-        ...prev,
-        { role: "ai", text: "Connection error - please try again in a moment." },
-      ]);
-    } finally {
-      setIsTyping(false);
-    }
+    sendToReceptionist(message, "web");
   };
 
+  const handleUtterance = useCallback(
+    (said: string) => sendToReceptionist(said, "voice"),
+    [sendToReceptionist]
+  );
+  const browserVoice = useBrowserVoice(handleUtterance);
+
+  // Leaving the page hangs up a premium call; the browser voice hook cleans up itself.
+  useEffect(() => () => vapiRef.current?.stop(), []);
+
   const toggleVoiceCall = async () => {
+    if (browserVoice.state !== "idle") {
+      browserVoice.stop();
+      return;
+    }
     if (callStatus === "active" || callStatus === "connecting") {
       vapiRef.current?.stop();
       setCallStatus("inactive");
-      setTimeout(() => fetchData(), 2000);
+      setTimeout(fetchData, 2000);
+      return;
+    }
+    setVoiceBooking(undefined);
+    if (!VAPI_PUBLIC_KEY || !VAPI_ASSISTANT_ID || vapiBroken.current) {
+      browserVoice.start();
       return;
     }
 
     setCallStatus("connecting");
+    let connected = false;
+    let gaveUp = false;
+    // A premium call that cannot start (no credit, bad settings) hands over to the free voice.
+    const failed = (payload: unknown) => {
+      if (gaveUp) return;
+      if (connected) {
+        toast.error("The voice call was interrupted.", TOAST);
+        return;
+      }
+      gaveUp = true;
+      vapiBroken.current = true;
+      vapiRef.current?.stop();
+      vapiRef.current = null;
+      setCallStatus("inactive");
+      const detail = voiceErrorMessage(payload);
+      const reason = /wallet balance/i.test(detail)
+        ? "the voice account has no credit"
+        : detail.replace(/[.\s]+$/, "").slice(0, 140);
+      setVoiceNote(`Premium voice is unavailable${reason ? ` (${reason})` : ""}. Using free browser voice.`);
+      browserVoice.start();
+    };
     try {
       const Vapi = (await import("@vapi-ai/web")).default;
-      const vapi = new Vapi(process.env.NEXT_PUBLIC_VAPI_PUBLIC_KEY!);
-      vapiRef.current = vapi as unknown as VapiInstance;
-
-      vapi.on("call-start", () => setCallStatus("active"));
+      const vapi = new Vapi(VAPI_PUBLIC_KEY) as unknown as VapiInstance;
+      vapiRef.current = vapi;
+      vapi.on("call-start", () => {
+        connected = true;
+        setCallStatus("active");
+      });
       vapi.on("call-end", () => {
         setCallStatus("inactive");
         fetchData();
       });
-
-      await vapi.start(process.env.NEXT_PUBLIC_VAPI_ASSISTANT_ID!);
+      vapi.on("error", failed);
+      await vapi.start(VAPI_ASSISTANT_ID);
     } catch (error) {
-      console.error("Vapi Error:", error);
-      setCallStatus("inactive");
-      toast.error("Microphone permission denied, or the voice service failed to load.");
+      console.warn("Vapi Error:", error);
+      failed(error);
     }
   };
 
+  const toggleWidget = () => {
+    if (isSimulatorOpen) browserVoice.stop();
+    setIsSimulatorOpen(!isSimulatorOpen);
+  };
+
+  const voiceState: "inactive" | "connecting" | "active" =
+    callStatus !== "inactive" ? callStatus : browserVoice.state !== "idle" ? "active" : "inactive";
+  const voiceLabel =
+    callStatus === "active"
+      ? "Listening..."
+      : callStatus === "connecting"
+        ? "Connecting..."
+        : { idle: "Ready", listening: "Listening...", thinking: "Thinking...", speaking: "Speaking..." }[
+            browserVoice.state
+          ];
+
   const renderCalendarRow = (hourString: string) => {
-    const isPast = isPastSlot(getFormDateString(selectedDate), hourString);
+    const isPast = isPastSlot(toDateString(selectedDate), hourString);
     const hourApts = displayedAppointments.filter((apt) => apt.time === hourString);
     return (
       <div
@@ -360,9 +559,9 @@ export default function MediForgeDashboard() {
       <header className="flex shrink-0 items-center justify-between border-b border-border bg-background px-8 py-4">
         <div>
           <h1 className="text-xl font-semibold tracking-tight text-ink">MediForge HQ</h1>
-          <p className="mt-1 flex items-center gap-2 text-sm text-ink-muted">
-            <span className="size-2 rounded-full bg-success" />
-            AI &amp; database sync online
+          <p role="status" className="mt-1 flex items-center gap-2 text-sm text-ink-muted">
+            <span className={`size-2 shrink-0 rounded-full ${CONNECTION_TEXT[connection].dot}`} />
+            {CONNECTION_TEXT[connection].label}
           </p>
         </div>
         <div className="flex items-center gap-3">
@@ -381,7 +580,7 @@ export default function MediForgeDashboard() {
               ))}
             </Select>
           </div>
-          <Button variant="ghost" size="icon" onClick={fetchData} aria-label="Refresh">
+          <Button variant="ghost" size="icon" onClick={refresh} aria-label="Refresh">
             <ArrowClockwiseIcon className={isLoading ? "animate-spin" : ""} />
           </Button>
         </div>
@@ -393,10 +592,14 @@ export default function MediForgeDashboard() {
             <h2 className="text-sm font-semibold uppercase tracking-wide text-ink">Agenda overview</h2>
           </div>
           <div className="flex-1 overflow-y-auto custom-scrollbar p-4">
-            {isLoading ? (
-              <p className="p-4 text-sm text-ink-muted">Loading...</p>
+            {!hasData ? (
+              <p className="p-4 text-sm text-ink-muted">
+                {isDown(connection)
+                  ? "The schedule will appear as soon as the server answers."
+                  : "Loading the schedule..."}
+              </p>
             ) : displayedAppointments.length === 0 ? (
-              <p className="mt-10 text-center text-sm text-ink-subtle">No appointments</p>
+              <p className="mt-10 text-center text-sm text-ink-muted">No appointments on this day</p>
             ) : (
               displayedAppointments.map((apt) => (
                 <button
@@ -423,8 +626,8 @@ export default function MediForgeDashboard() {
             <div className="flex items-center gap-2">
               <Input
                 type="date"
-                value={getFormDateString(selectedDate)}
-                onChange={(e) => e.target.value && setSelectedDate(new Date(e.target.value))}
+                value={toDateString(selectedDate)}
+                onChange={(e) => e.target.value && setSelectedDate(fromDateString(e.target.value))}
                 className="w-auto cursor-pointer"
               />
               <Button variant="outline" size="sm" onClick={() => setSelectedDate(new Date())}>
@@ -447,15 +650,19 @@ export default function MediForgeDashboard() {
             <div className="flex items-center gap-3">
               <div className="relative flex size-10 items-center justify-center rounded-full bg-accent-tint">
                 <SparkleIcon className="size-4 text-accent-ink" weight="fill" />
-                <span className="absolute bottom-0 right-0 size-2.5 rounded-full border-2 border-surface bg-success" />
+                <span
+                  className={`absolute bottom-0 right-0 size-2.5 rounded-full border-2 border-surface ${isDown(connection) ? "bg-danger" : "bg-success"}`}
+                />
               </div>
               <div>
                 <h3 className="text-sm font-medium text-ink">AI Receptionist</h3>
-                <p className="text-[11px] font-medium text-success">Online</p>
+                <p className={`text-[11px] font-medium ${isDown(connection) ? "text-danger" : "text-success"}`}>
+                  {isDown(connection) ? "Offline" : "Online"}
+                </p>
               </div>
             </div>
             <button
-              onClick={() => setIsSimulatorOpen(false)}
+              onClick={toggleWidget}
               className="flex size-8 items-center justify-center rounded-full text-ink-subtle transition-colors hover:bg-border hover:text-ink"
               aria-label="Close"
             >
@@ -484,6 +691,7 @@ export default function MediForgeDashboard() {
                       className={`max-w-[85%] whitespace-pre-wrap rounded-lg px-4 py-2.5 text-sm ${msg.role === "user" ? "bg-accent text-white" : "border border-border bg-background text-ink"}`}
                     >
                       {msg.text}
+                      {msg.booking && <BookingSummary booking={msg.booking} />}
                     </div>
                   </div>
                 ))}
@@ -501,10 +709,13 @@ export default function MediForgeDashboard() {
               <div className="shrink-0 border-t border-border bg-background p-3">
                 <div className="flex items-center gap-2">
                   <Input
+                    ref={chatInputRef}
                     value={inputText}
                     onChange={(e) => setInputText(e.target.value)}
-                    onKeyDown={(e) => e.key === "Enter" && handleSendMessage()}
+                    onKeyDown={(e) => e.key === "Enter" && !e.nativeEvent.isComposing && handleSendMessage()}
                     placeholder="Message AI to book a slot..."
+                    aria-label="Message the AI receptionist"
+                    maxLength={2000}
                     disabled={isTyping}
                   />
                   <Button
@@ -543,55 +754,82 @@ export default function MediForgeDashboard() {
               >
                 Launch WhatsApp
               </a>
-              <p className="mt-4 text-[10px] text-ink-subtle">
-                Send the code above to +1 415 523 8886 to start the demo.
+              <p className="mt-4 text-[11px] text-ink-muted">
+                Send the code above to +1 415 523 8886 to start the demo. The sandbox forgets a
+                phone after 3 days, so send the code again if replies stop.
               </p>
             </div>
           )}
 
           {activeTab === "voice" && (
-            <div className="relative flex flex-1 flex-col items-center justify-center overflow-hidden bg-surface/50 p-6 text-center">
-              <div className="z-10 flex flex-col items-center">
+            <div className="flex flex-1 flex-col items-center overflow-y-auto custom-scrollbar bg-surface/50 p-6 text-center">
+              <div className="my-auto flex flex-col items-center">
                 <h3 className="mb-2 text-xl font-semibold tracking-tight text-ink">Live AI call</h3>
-                <p className="mb-10 max-w-62.5 text-sm text-ink-muted">
-                  {callStatus === "inactive"
+                <p className={`max-w-62.5 text-sm text-ink-muted ${voiceState === "active" ? "mb-4" : "mb-8"}`}>
+                  {voiceState === "inactive"
                     ? "Tap to start a real-time voice conversation with the AI."
-                    : callStatus === "connecting"
+                    : voiceState === "connecting"
                       ? "Connecting to the voice service..."
-                      : "Call in progress - speak naturally."}
+                      : "Call in progress. Speak naturally, and tap to hang up."}
                 </p>
 
                 <button
                   onClick={toggleVoiceCall}
-                  disabled={callStatus === "connecting"}
-                  className={`relative flex size-28 items-center justify-center rounded-full shadow-xl transition-all duration-300 ${
-                    callStatus === "inactive"
+                  disabled={voiceState === "connecting" || !chatSessionId}
+                  aria-label={voiceState === "active" ? "End the call" : "Start a voice call"}
+                  className={`relative flex size-28 shrink-0 items-center justify-center rounded-full shadow-xl transition-all duration-300 ${
+                    voiceState === "inactive"
                       ? "bg-ink text-background hover:scale-105"
-                      : callStatus === "connecting"
+                      : voiceState === "connecting"
                         ? "bg-warning text-white"
                         : "bg-danger text-white hover:scale-95"
                   }`}
                 >
-                  {callStatus === "active" && (
+                  {(callStatus === "active" || browserVoice.state === "listening") && (
                     <span className="absolute size-full animate-ping rounded-full bg-danger/30" />
                   )}
-                  {callStatus === "inactive" && <MicrophoneIcon className="size-9" weight="fill" />}
-                  {callStatus === "connecting" && <PhoneCallIcon className="size-9 animate-pulse" weight="fill" />}
-                  {callStatus === "active" && <StopCircleIcon className="z-10 size-9" weight="fill" />}
+                  {voiceState === "inactive" && <MicrophoneIcon className="size-9" weight="fill" />}
+                  {voiceState === "connecting" && <PhoneCallIcon className="size-9 animate-pulse" weight="fill" />}
+                  {voiceState === "active" && <StopCircleIcon className="z-10 size-9" weight="fill" />}
                 </button>
 
                 <p
-                  className={`mt-8 text-xs font-semibold uppercase tracking-widest ${callStatus === "active" ? "text-danger" : "text-ink-subtle"}`}
+                  role="status"
+                  className={`mt-4 text-xs font-semibold uppercase tracking-widest ${voiceState === "active" ? "text-danger" : "text-ink-muted"}`}
                 >
-                  {callStatus === "inactive" ? "Ready" : callStatus === "connecting" ? "Connecting..." : "Listening..."}
+                  {voiceLabel}
                 </p>
+
+                {browserVoice.state !== "idle" && (
+                  <div className="mt-3 w-full max-w-72 text-sm">
+                    {browserVoice.state === "speaking" ? (
+                      <p className="max-h-24 overflow-y-auto custom-scrollbar text-ink">{browserVoice.saying}</p>
+                    ) : (
+                      browserVoice.heard && <p className="text-ink-muted">You said: {browserVoice.heard}</p>
+                    )}
+                  </div>
+                )}
+                {voiceBooking && (
+                  <div className="w-full max-w-72">
+                    <BookingSummary booking={voiceBooking} />
+                  </div>
+                )}
+                {browserVoice.error && (
+                  <p role="alert" className="mt-4 max-w-72 rounded-md bg-danger-tint px-3 py-2 text-xs text-danger">
+                    {browserVoice.error}
+                  </p>
+                )}
+                {voiceNote && <p className="mt-4 max-w-72 text-[11px] text-ink-muted">{voiceNote}</p>}
+                {!browserVoice.supported && (
+                  <p className="mt-4 max-w-72 text-[11px] text-ink-muted">Free browser voice needs Chrome or Edge.</p>
+                )}
               </div>
             </div>
           )}
         </div>
 
         <button
-          onClick={() => setIsSimulatorOpen((v) => !v)}
+          onClick={toggleWidget}
           className={`flex size-14 items-center justify-center rounded-full border-4 border-background shadow-xl transition-transform hover:scale-105 ${isSimulatorOpen ? "rotate-45 bg-ink text-background" : "bg-accent text-white"}`}
           aria-label={isSimulatorOpen ? "Close AI widget" : "Open AI widget"}
         >
@@ -613,6 +851,20 @@ export default function MediForgeDashboard() {
                   required
                   value={formData.patient_name}
                   onChange={(e) => setFormData({ ...formData, patient_name: e.target.value })}
+                />
+              </div>
+              <div className="col-span-2">
+                <Label htmlFor="patient-phone">Phone number</Label>
+                <Input
+                  id="patient-phone"
+                  required={!editingId}
+                  type="tel"
+                  inputMode="tel"
+                  pattern="[0-9+ \-]{10,20}"
+                  title="At least 10 digits"
+                  placeholder="10 digit mobile number"
+                  value={formData.patient_phone}
+                  onChange={(e) => setFormData({ ...formData, patient_phone: e.target.value })}
                 />
               </div>
               <div className="col-span-2">
@@ -648,6 +900,15 @@ export default function MediForgeDashboard() {
                   ))}
                 </Select>
               </div>
+              <div className="col-span-2">
+                <Label htmlFor="visit-reason">Reason for visit</Label>
+                <Input
+                  id="visit-reason"
+                  placeholder="Walk-in consultation"
+                  value={formData.notes}
+                  onChange={(e) => setFormData({ ...formData, notes: e.target.value })}
+                />
+              </div>
               {editingId && (
                 <div className="col-span-2">
                   <Label>Patient status</Label>
@@ -655,10 +916,11 @@ export default function MediForgeDashboard() {
                     value={formData.status}
                     onChange={(e) => setFormData({ ...formData, status: e.target.value })}
                   >
-                    <option value="Scheduled">Scheduled (upcoming)</option>
-                    <option value="Checked-In">Checked-in (waiting area)</option>
-                    <option value="Completed">Completed (done)</option>
-                    <option value="Cancelled">Cancelled (no show)</option>
+                    {(STATUSES.includes(formData.status) ? STATUSES : [formData.status, ...STATUSES]).map((s) => (
+                      <option key={s} value={s}>
+                        {STATUS_LABELS[s] ?? s}
+                      </option>
+                    ))}
                   </Select>
                 </div>
               )}
@@ -682,6 +944,38 @@ export default function MediForgeDashboard() {
           </form>
         </DialogContent>
       </Dialog>
+    </div>
+  );
+}
+
+function BookingSummary({ booking }: { booking: BookingChange }) {
+  const day = fromDateString(booking.date).toLocaleDateString("en-IN", {
+    weekday: "short",
+    day: "numeric",
+    month: "short",
+  });
+  return (
+    <div className="mt-3 border-t border-border pt-2.5 text-left text-xs text-ink-muted">
+      <p className="flex items-start gap-1.5 font-medium text-ink">
+        <CheckCircleIcon className="mt-px size-4 shrink-0 text-success" weight="fill" />
+        <span>
+          <span className="capitalize">{booking.action}</span>: {booking.doctor}, {day}, {booking.time}
+        </span>
+      </p>
+      {booking.slip_url && (
+        <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1">
+          <a
+            href={`${API}${booking.slip_url}`}
+            target="_blank"
+            rel="noreferrer"
+            className="flex items-center gap-1.5 font-medium text-accent-ink underline-offset-2 hover:underline"
+          >
+            <FilePdfIcon className="size-4" />
+            Open PDF slip
+          </a>
+          <span>{booking.whatsapp_sent ? "Sent on WhatsApp" : "Not sent on WhatsApp"}</span>
+        </div>
+      )}
     </div>
   );
 }

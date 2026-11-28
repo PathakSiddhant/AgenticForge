@@ -116,6 +116,14 @@
   --z-modal: 50;
   --z-tooltip: 60;
   --z-toast: 70;
+
+  /* Tailwind only creates z-modal and friends from the --z-index-* names. */
+  --z-index-sticky: 20;
+  --z-index-dropdown: 30;
+  --z-index-modal-backdrop: 40;
+  --z-index-modal: 50;
+  --z-index-tooltip: 60;
+  --z-index-toast: 70;
 }
 
 @layer base {
