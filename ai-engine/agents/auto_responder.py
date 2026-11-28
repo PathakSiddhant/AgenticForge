@@ -3,11 +3,11 @@
 import json
 from fastapi import APIRouter
 from pydantic import BaseModel, Field
-from google import genai
 from google.genai import types
 
+import llm
+
 router = APIRouter()
-client = genai.Client()
 
 # ==========================================
 # ENTERPRISE SCHEMA: Auto-Responder Draft
@@ -39,8 +39,7 @@ def generate_reply(request: ResponderRequest):
 
         combined_content = f"CUSTOMER NAME: {request.customer_name}\n\nCOMPANY POLICY:\n{request.company_policy}\n\nCUSTOMER MESSAGE:\n{request.customer_message}"
 
-        response = client.models.generate_content(
-            model='gemini-3.6-flash',
+        response = llm.generate_content(
             contents=combined_content,
             config=types.GenerateContentConfig(
                 response_mime_type="application/json",

@@ -4,12 +4,12 @@ import json
 from fastapi import APIRouter
 from pydantic import BaseModel, Field
 from typing import List, Optional
-from google import genai
 from google.genai import types
+
+import llm
 
 # Ye Router ek chota server hai jo sirf is file ko manage karega
 router = APIRouter()
-client = genai.Client()
 
 # Core Concept: Pydantic Schema
 class PersonDataSchema(BaseModel):
@@ -26,8 +26,7 @@ class StructureRequest(BaseModel):
 @router.post("/api/structure")
 def structure_data(request: StructureRequest):
     try:
-        response = client.models.generate_content(
-            model='gemini-3.6-flash',
+        response = llm.generate_content(
             contents=request.message,
             config=types.GenerateContentConfig(
                 response_mime_type="application/json",

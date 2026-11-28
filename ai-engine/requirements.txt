@@ -1,15 +1,18 @@
-fastapi
-uvicorn
-python-multipart
-pydantic
-python-dotenv
-psycopg2-binary
-google-generativeai
-google-genai
-twilio
-fpdf2
-PyPDF2
-pinecone
-pandas
-xlsxwriter
-requests
+# Pinned to the versions tested together, so a redeploy cannot pull a breaking release.
+fastapi==0.135.1
+uvicorn==0.41.0
+python-multipart==0.0.22
+pydantic==2.12.5
+python-dotenv==1.2.2
+psycopg2-binary==2.9.11
+google-genai==1.66.0
+# Only the offline scripts in scripts/ still use the older Google SDK.
+google-generativeai==0.8.6
+httpx==0.28.1
+twilio==9.10.3
+fpdf2==2.8.7
+PyPDF2==3.0.1
+pinecone==8.1.0
+pandas==3.0.1
+xlsxwriter==3.2.9
+requests==2.32.5

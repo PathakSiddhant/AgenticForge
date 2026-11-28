@@ -1,13 +1,7 @@
 # Path: ai-engine/agents/lead_scorer.py
-import os
 import json
-import google.generativeai as genai
-from dotenv import load_dotenv
 
-load_dotenv()
-
-# Configure Gemini
-genai.configure(api_key=os.getenv("GEMINI_API_KEY"))
+import llm
 
 def score_lead_with_ai(lead_data: dict) -> dict:
     """
@@ -48,10 +42,8 @@ def score_lead_with_ai(lead_data: dict) -> dict:
     """
     
     try:
-        # Using Gemini 1.5 Flash for fast real-time processing
-        model = genai.GenerativeModel('gemini-3.6-flash')
-        response = model.generate_content(prompt)
-        
+        response = llm.generate_content(prompt)
+
         # Clean the response just in case Gemini adds markdown backticks
         raw_text = response.text.strip()
         if raw_text.startswith("```json"):

@@ -4,11 +4,11 @@ import json
 from fastapi import APIRouter
 from pydantic import BaseModel, Field
 from typing import List
-from google import genai
 from google.genai import types
 
+import llm
+
 router = APIRouter()
-client = genai.Client()
 
 # ==========================================
 # ENTERPRISE SCHEMA: Churn Prediction
@@ -38,8 +38,7 @@ def predict_churn(request: ChurnRequest):
 
         combined_content = f"CUSTOMER TENURE: {request.customer_tenure}\n\nSUPPORT TICKET HISTORY:\n{request.customer_history}"
 
-        response = client.models.generate_content(
-            model='gemini-3.6-flash',
+        response = llm.generate_content(
             contents=combined_content,
             config=types.GenerateContentConfig(
                 response_mime_type="application/json",

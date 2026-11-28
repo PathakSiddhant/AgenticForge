@@ -12,26 +12,29 @@ if hasattr(sys.stdout, "reconfigure"):
 import os
 import json
 import uuid
-import datetime
 import random
 import string
 import threading  # 🌟 NEW: Added for Background Thread
 import time       # 🌟 NEW: Added for Time delays
 import io         # 🌟 NEW: Added for Excel Export
+import asyncio
 import pandas as pd # 🌟 NEW: Added for Excel Export
 from collections import OrderedDict
-import google.generativeai as genai 
-from pinecone import Pinecone 
+from concurrent.futures import ThreadPoolExecutor
+from pinecone import Pinecone
 from fastapi.staticfiles import StaticFiles
 from fastapi import FastAPI, Request, Form, Response, HTTPException, BackgroundTasks
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import StreamingResponse, PlainTextResponse # 🌟 NEW: Added for Excel & Memo Export
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from dotenv import load_dotenv
-from typing import Optional 
+from typing import Literal, Optional
 
 # Import Local Modules
+import llm
 from db import get_db_connection
+from utils import STATIC_DIR, send_whatsapp_text, split_message
 
 load_dotenv()
 
@@ -85,7 +88,7 @@ from agents import vendor_negotiator
 from agents import crisis_manager
 
 # Enterprise Workflow (MediForge)
-from agents.mediforge_receptionist import MediForgeReceptionist
+from agents.mediforge_receptionist import MediForgeReceptionist, normalize_phone, now_ist, run_tool
 from twilio.twiml.messaging_response import MessagingResponse
 
 # 🌟 ENTERPRISE WORKFLOW (LEADFORGE AI BRAIN)
@@ -130,15 +133,26 @@ def clean_past_meetings():
         finally:
             conn.close()
 
+ENABLE_EMAIL_LISTENER = os.getenv("ENABLE_EMAIL_LISTENER", "true").strip().lower() not in ("0", "false", "no", "off")
+EMAIL_POLL_SECONDS = max(5, int(os.getenv("EMAIL_POLL_SECONDS") or 15))
+# Querying every few seconds would keep the serverless database awake all day.
+MEETING_SWEEP_SECONDS = 600
+
 def start_background_tasks():
     print("🎧 [Background Worker] Started. Monitoring emails & sweeping old meetings...")
+    if not ENABLE_EMAIL_LISTENER:
+        print("📭 [Background Worker] Email listener is off (ENABLE_EMAIL_LISTENER=false).")
+    next_sweep = 0.0
     while True:
         try:
-            clean_past_meetings() # 🌟 NAYA: Auto-update past meetings (Soft Delete)
-            check_inbox()         # Email check
+            if time.monotonic() >= next_sweep:
+                next_sweep = time.monotonic() + MEETING_SWEEP_SECONDS
+                clean_past_meetings() # 🌟 NAYA: Auto-update past meetings (Soft Delete)
+            if ENABLE_EMAIL_LISTENER:
+                check_inbox()         # Email check
         except Exception as e:
             print(f"⚠️ Background Task Error: {e}")
-        time.sleep(15)  # Run every 15 seconds
+        time.sleep(EMAIL_POLL_SECONDS)
 
 @app.on_event("startup")
 def startup_event():
@@ -149,8 +163,8 @@ def startup_event():
 # ==========================================
 # 📂 HOST STATIC FILES (FOR PDF DOWNLOADS)
 # ==========================================
-os.makedirs("static", exist_ok=True) 
-app.mount("/static", StaticFiles(directory="static"), name="static")
+os.makedirs(STATIC_DIR, exist_ok=True)
+app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
 # 🌟 LINK GENERATOR (Moved up so all endpoints can use it)
 def generate_meet_link():
@@ -212,6 +226,28 @@ app.include_router(crisis_manager.router)
 def health_check():
     return {"status": "AI Engine is running perfectly!"}
 
+@app.get("/api/health")
+def health_details():
+    """What is actually working right now. Booleans only, never any secret."""
+    database = False
+    conn = get_db_connection()
+    if conn:
+        try:
+            conn.cursor().execute("SELECT 1")
+            database = True
+        except Exception as e:
+            print(f"⚠️ Health check DB error: {e}")
+        finally:
+            conn.close()
+    return {
+        "status": "ok",
+        "database": database,
+        "ai_configured": bool(os.getenv("GEMINI_API_KEY")),
+        "whatsapp_configured": all(os.getenv(k) for k in ("TWILIO_ACCOUNT_SID", "TWILIO_AUTH_TOKEN", "TWILIO_WHATSAPP_NUMBER")),
+        "models": llm.model_status(),
+        "time_ist": now_ist().isoformat(timespec="seconds"),
+    }
+
 
 # ==========================================
 # 🌟 ENTERPRISE WORKFLOWS: MEDIFORGE ENDPOINTS
@@ -225,47 +261,60 @@ def health_check():
 # a long-running server doesn't accumulate sessions forever.
 _MAX_RECEPTIONIST_SESSIONS = 500
 _receptionist_sessions: "OrderedDict[str, MediForgeReceptionist]" = OrderedDict()
+_receptionist_lock = threading.Lock()
 
-def get_receptionist_session(session_id: str) -> MediForgeReceptionist:
-    existing = _receptionist_sessions.get(session_id)
-    if existing is not None:
-        _receptionist_sessions.move_to_end(session_id)
-        return existing
-    agent = MediForgeReceptionist()
-    _receptionist_sessions[session_id] = agent
-    if len(_receptionist_sessions) > _MAX_RECEPTIONIST_SESSIONS:
-        _receptionist_sessions.popitem(last=False)
-    return agent
+def get_receptionist_session(session_id: str, caller_phone: Optional[str] = None) -> MediForgeReceptionist:
+    with _receptionist_lock:
+        existing = _receptionist_sessions.get(session_id)
+        if existing is not None:
+            _receptionist_sessions.move_to_end(session_id)
+            return existing
+        agent = MediForgeReceptionist(caller_phone=caller_phone)
+        _receptionist_sessions[session_id] = agent
+        if len(_receptionist_sessions) > _MAX_RECEPTIONIST_SESSIONS:
+            _receptionist_sessions.popitem(last=False)
+        return agent
 
 # 2. Pydantic Models for Input Validation
 class ChatRequest(BaseModel):
-    message: str
-    session_id: str
+    message: str = Field(min_length=1, max_length=2000)
+    session_id: str = Field(min_length=1, max_length=100)
+    channel: Literal["web", "voice"] = "web"
 
 class ManualBooking(BaseModel):
     patient_name: str
-    patient_phone: str
+    patient_phone: str = ""
     doctor_id: int
     date: str  # Format: YYYY-MM-DD
     time: str  # Format: HH:MM AM/PM
     status: str = "Scheduled"
-    notes: str
+    notes: Optional[str] = ""
+
+    def stored_phone(self) -> str:
+        return normalize_phone(self.patient_phone) or self.patient_phone.strip()[:20]
 
 # 3. Endpoint: AI Chat Simulator
+# A plain "def" so the slow AI call runs in a worker thread and never freezes the dashboard.
 @app.post("/api/mediforge/chat")
-async def mediforge_chat(request: ChatRequest):
+def mediforge_chat(request: ChatRequest):
     """Handles messages from the AI Agent widget - one Gemini chat session per browser session_id."""
-    agent = get_receptionist_session(request.session_id)
-    ai_reply = agent.chat(request.message)
-    return {"reply": ai_reply}
+    try:
+        agent = get_receptionist_session(request.session_id)
+        result = agent.chat(request.message, channel=request.channel)
+    except Exception as e:
+        print(f"❌ MediForge Chat Error: {type(e).__name__}: {e}")
+        return {"reply": "Sorry, something went wrong on our side. Please try again.", "ok": False,
+                "appointments_changed": False, "booking": None}
+    return {"reply": result.reply, "ok": result.ok,
+            "appointments_changed": result.booking is not None, "booking": result.booking}
 
 # 4. Endpoint: Fetch Live Appointments for Dashboard
 @app.get("/api/mediforge/appointments")
 def get_live_appointments():
     """Fetches real appointments from Neon DB for the Dashboard Grid/Calendar"""
     conn = get_db_connection()
-    if not conn: return []
-    
+    if not conn: raise HTTPException(status_code=503, detail="The appointment database is unreachable.")
+
     try:
         cur = conn.cursor()
         cur.execute("""
@@ -285,7 +334,7 @@ def get_live_appointments():
         return appointments
     except Exception as e:
         print(f"Error fetching DB: {e}")
-        return []
+        raise HTTPException(status_code=503, detail="Could not read appointments.")
     finally:
         conn.close()
 
@@ -310,8 +359,8 @@ def create_manual_appointment(booking: ManualBooking):
         cur.execute("""
             INSERT INTO appointments (patient_name, patient_phone, doctor_id, appointment_date, status, notes)
             VALUES (%s, %s, %s, %s::timestamp, %s, %s) RETURNING id
-        """, (booking.patient_name, booking.patient_phone, booking.doctor_id, full_datetime, booking.status, booking.notes))
-        
+        """, (booking.patient_name, booking.stored_phone(), booking.doctor_id, full_datetime, booking.status, booking.notes or ""))
+
         conn.commit()
         return {"status": "success"}
     except Exception as e:
@@ -341,7 +390,7 @@ def update_appointment(apt_id: int, booking: ManualBooking):
             UPDATE appointments 
             SET patient_name=%s, patient_phone=%s, doctor_id=%s, appointment_date=%s::timestamp, status=%s, notes=%s
             WHERE id=%s
-        """, (booking.patient_name, booking.patient_phone, booking.doctor_id, full_datetime, booking.status, booking.notes, apt_id))
+        """, (booking.patient_name, booking.stored_phone(), booking.doctor_id, full_datetime, booking.status, booking.notes or "", apt_id))
         conn.commit()
         return {"status": "success"}
     except Exception as e:
@@ -370,32 +419,56 @@ def delete_appointment(apt_id: int):
 @app.get("/api/mediforge/doctors")
 def get_doctors():
     conn = get_db_connection()
-    if not conn: return []
+    if not conn: raise HTTPException(status_code=503, detail="The appointment database is unreachable.")
     try:
         cur = conn.cursor()
         cur.execute("SELECT id, name, specialty FROM doctors ORDER BY specialty, name")
         return cur.fetchall()
     except Exception as e:
-        return []
+        print(f"Error fetching doctors: {e}")
+        raise HTTPException(status_code=503, detail="Could not read doctors.")
     finally:
         conn.close()
-        
+
 # 9. ENDPOINT: THE WHATSAPP WEBHOOK (TWILIO)
-@app.post("/api/whatsapp")
-async def whatsapp_webhook(Body: str = Form(...), From: str = Form(...)):
-    print(f"\n📱 [WHATSAPP MSG] From {From}: {Body}")
+# Twilio abandons a webhook after 15 seconds. Slower answers are sent afterwards
+# through the Twilio API, so the patient always gets a reply.
+WHATSAPP_REPLY_WINDOW_SECONDS = 12
+_whatsapp_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="whatsapp")
+
+def _whatsapp_answer(sender: str, body: str) -> str:
     try:
-        agent = get_receptionist_session(f"whatsapp:{From}")
-        ai_reply = agent.chat(Body)
-        twiml_response = MessagingResponse()
-        twiml_response.message(ai_reply)
-        return Response(content=str(twiml_response), media_type="application/xml")
+        phone = normalize_phone(sender.removeprefix("whatsapp:"))
+        agent = get_receptionist_session(f"whatsapp:{sender}", caller_phone=phone)
+        return agent.chat(body, channel="whatsapp").reply
     except Exception as e:
         print(f"❌ WhatsApp Webhook Error: {e}")
-        error_msg = MessagingResponse()
-        error_msg.message("Sorry, our AI system is currently offline. Please try again later.")
-        return Response(content=str(error_msg), media_type="application/xml")
-    
+        return "Sorry, our AI system is currently offline. Please try again in a few minutes."
+
+def _twiml(text: Optional[str]) -> Response:
+    twiml_response = MessagingResponse()
+    for part in split_message(text or ""):
+        twiml_response.message(part)
+    return Response(content=str(twiml_response), media_type="application/xml")
+
+@app.post("/api/whatsapp")
+async def whatsapp_webhook(From: str = Form(...), Body: str = Form("")):
+    print(f"\n📱 [WHATSAPP MSG] From ...{From[-4:]}: {Body}")
+    if not Body.strip():
+        return _twiml("Please type your message and I will help you with your appointment.")
+
+    job = _whatsapp_pool.submit(_whatsapp_answer, From, Body)
+    try:
+        reply = await asyncio.wait_for(
+            asyncio.shield(asyncio.wrap_future(job)), timeout=WHATSAPP_REPLY_WINDOW_SECONDS
+        )
+        return _twiml(reply)
+    except asyncio.TimeoutError:
+        job.add_done_callback(
+            lambda done: _whatsapp_pool.submit(send_whatsapp_text, From, done.result())
+        )
+        return _twiml(None)
+
 # 10. THE FINAL BOSS: VAPI.AI VOICE WEBHOOK
 
 @app.post("/api/vapi/webhook")
@@ -403,43 +476,26 @@ async def vapi_webhook(request: Request):
     try:
         payload = await request.json()
         message = payload.get("message", {})
+        if message.get("type") != "tool-calls":
+            return {"status": "ignored message type"}
 
-        if message.get("type") == "tool-calls":
-            results = []
-            from agents.mediforge_receptionist import check_availability, book_appointment, lookup_appointment, cancel_appointment
-
-            for tool_call in message.get("toolCalls", []):
-                function_name = tool_call.get("function", {}).get("name")
-                raw_arguments = tool_call.get("function", {}).get("arguments", "{}")
-                
-                if isinstance(raw_arguments, str):
-                    arguments = json.loads(raw_arguments)
-                else:
-                    arguments = raw_arguments
-
-                call_id = tool_call.get("id")
-                print(f"\n📞 [VOICE AI ACTION] Calling {function_name} with: {arguments}")
-                result_str = ""
-                
-                if function_name == "check_availability":
-                    result_str = check_availability(arguments.get("specialty_category"), arguments.get("target_date"))
-                elif function_name == "book_appointment":
-                    symptoms = arguments.get("symptoms", "Voice Consultation")
-                    result_str = book_appointment(
-                        arguments.get("patient_name"), arguments.get("patient_phone"), 
-                        arguments.get("specialty_category"), arguments.get("appointment_date"), 
-                        arguments.get("appointment_time"), symptoms
-                    )
-                elif function_name == "lookup_appointment":
-                    result_str = lookup_appointment(arguments.get("patient_phone"))
-                elif function_name == "cancel_appointment":
-                    result_str = cancel_appointment(arguments.get("patient_phone"))
-                else:
-                    result_str = "Error: Unknown tool."
-
-                results.append({"toolCallId": call_id, "result": result_str})
-            return {"results": results}
-        return {"status": "ignored message type"}
+        results = []
+        for tool_call in message.get("toolCallList") or message.get("toolCalls") or []:
+            function = tool_call.get("function") or {}
+            function_name = function.get("name") or tool_call.get("name")
+            raw_arguments = function.get("arguments", tool_call.get("arguments"))
+            try:
+                arguments = json.loads(raw_arguments) if isinstance(raw_arguments, str) else dict(raw_arguments or {})
+            except (TypeError, ValueError):
+                arguments = {}
+            print(f"\n📞 [VOICE AI ACTION] Calling {function_name}")
+            if function_name == "book_appointment":
+                arguments.setdefault("symptoms", "Voice Consultation")
+            # A caller cannot pick from a list, so act on their soonest appointment.
+            outcome = await run_in_threadpool(run_tool, function_name, arguments, pick_soonest=True)
+            # Vapi expects each result as a single line of text.
+            results.append({"toolCallId": tool_call.get("id"), "result": " ".join(outcome.message.split())})
+        return {"results": results}
     except Exception as e:
         print(f"❌ Voice Webhook Error: {e}")
         return {"error": str(e)}
@@ -881,8 +937,7 @@ def export_ai_memo(start_date: str, end_date: str):
         Format it professionally using Markdown headers, bullet points, and bold text. Keep it concise, actionable, and data-driven. Do not include placeholder text.
         """
         
-        model = genai.GenerativeModel('gemini-3.6-flash')
-        response = model.generate_content(prompt)
+        response = llm.generate_content(prompt)
         memo_text = response.text
         
         # File ko directly Markdown (.md) format mein download karwana
@@ -921,12 +976,7 @@ class SDRChatRequest(BaseModel):
     history: list = [] 
 
 def get_query_embedding(text):
-    result = genai.embed_content(
-        model="models/gemini-embedding-001",
-        content=text,
-        task_type="retrieval_query", 
-    )
-    return result['embedding'][:768] 
+    return llm.embed_query(text)
 
 
 @app.post("/api/chat/book")
@@ -981,7 +1031,7 @@ def chat_with_sdr(req: SDRChatRequest):
         retrieved_context = "No specific company knowledge could be retrieved at this moment."
 
     # 🌟 3. DYNAMIC PROMPT (The "Memory" & "Past Date Restriction" Fix)
-    current_date_str = datetime.datetime.now().strftime("%Y-%m-%d")
+    current_date_str = now_ist().strftime("%Y-%m-%d")  # India time, wherever the server runs
     
     if existing_meeting:
         ex_date = existing_meeting.get('meeting_date') if isinstance(existing_meeting, dict) else existing_meeting[0]
@@ -1027,8 +1077,7 @@ def chat_with_sdr(req: SDRChatRequest):
     """
     
     try:
-        model = genai.GenerativeModel('gemini-3.6-flash')
-        response = model.generate_content(prompt)
+        response = llm.generate_content(prompt)
         ai_reply = response.text.strip()
         
         # Clean JSON backticks

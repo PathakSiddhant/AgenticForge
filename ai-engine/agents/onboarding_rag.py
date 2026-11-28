@@ -5,11 +5,11 @@ import io
 import PyPDF2
 from fastapi import APIRouter, File, UploadFile, Form
 from pydantic import BaseModel, Field
-from google import genai
 from google.genai import types
 
+import llm
+
 router = APIRouter()
-client = genai.Client()
 
 # ==========================================
 # ENTERPRISE SCHEMA: Onboarding Q&A
@@ -49,8 +49,7 @@ async def answer_employee_query(
 
         combined_content = f"COMPANY MANUAL / POLICY DOCUMENT:\n{document_text}\n\nEMPLOYEE QUERY:\n{query}"
 
-        response = client.models.generate_content(
-            model='gemini-3.6-flash',
+        response = llm.generate_content(
             contents=combined_content,
             config=types.GenerateContentConfig(
                 response_mime_type="application/json",

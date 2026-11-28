@@ -4,11 +4,11 @@ import json
 from fastapi import APIRouter
 from pydantic import BaseModel, Field
 from typing import List
-from google import genai
 from google.genai import types
 
+import llm
+
 router = APIRouter()
-client = genai.Client()
 
 # ==========================================
 # ENTERPRISE SCHEMA: Portfolio Risk Dashboard
@@ -37,8 +37,7 @@ def analyze_portfolio(request: PortfolioRequest):
 
         prompt_content = f"PORTFOLIO HOLDINGS: {request.holdings}\nUSER'S MARKET OUTLOOK: {request.market_outlook}"
 
-        response = client.models.generate_content(
-            model='gemini-3.6-flash',
+        response = llm.generate_content(
             contents=prompt_content,
             config=types.GenerateContentConfig(
                 response_mime_type="application/json",

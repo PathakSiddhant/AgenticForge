@@ -4,11 +4,11 @@ import json
 from fastapi import APIRouter
 from pydantic import BaseModel, Field
 from typing import List
-from google import genai
 from google.genai import types
 
+import llm
+
 router = APIRouter()
-client = genai.Client()
 
 # ==========================================
 # ENTERPRISE SCHEMA: Cold Email Campaign
@@ -40,8 +40,7 @@ def generate_outreach(request: OutreachRequest):
 
         combined_content = f"PROSPECT CONTEXT:\n{request.prospect_info}\n\nOUR PRODUCT/OFFER:\n{request.our_product}\n\nDESIRED TONE:\n{request.tone}"
 
-        response = client.models.generate_content(
-            model='gemini-3.6-flash',
+        response = llm.generate_content(
             contents=combined_content,
             config=types.GenerateContentConfig(
                 response_mime_type="application/json",

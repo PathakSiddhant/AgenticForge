@@ -6,11 +6,11 @@ import PyPDF2
 from fastapi import APIRouter, File, UploadFile, Form
 from pydantic import BaseModel, Field
 from typing import List
-from google import genai
 from google.genai import types
 
+import llm
+
 router = APIRouter()
-client = genai.Client()
 
 # ==========================================
 # ENTERPRISE SCHEMA: EdTech Learning Path
@@ -66,8 +66,7 @@ async def generate_edu_plan(
 
         combined_content = f"STUDY MATERIAL (Excerpt):\n{material_text}"
 
-        response = client.models.generate_content(
-            model='gemini-3.6-flash',
+        response = llm.generate_content(
             contents=combined_content,
             config=types.GenerateContentConfig(
                 response_mime_type="application/json",

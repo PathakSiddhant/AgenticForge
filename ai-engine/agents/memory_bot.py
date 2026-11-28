@@ -3,11 +3,11 @@
 from fastapi import APIRouter
 from pydantic import BaseModel
 from typing import List
-from google import genai
 from google.genai import types
 
+import llm
+
 router = APIRouter()
-client = genai.Client()
 
 # 1. Frontend se aane wale history array ka format
 class MessageItem(BaseModel):
@@ -29,18 +29,17 @@ def chat_with_memory(request: ChatMemoryRequest):
                 types.Content(role=msg.role, parts=[types.Part.from_text(text=msg.content)])
             )
 
-        # Step B: AI ka ek "Chat Session" start karna purani memory ke saath
-        chat = client.chats.create(
-            model='gemini-3.6-flash',
+        # Step B: purani memory ke saath naya message jod kar AI ko bhejna
+        formatted_history.append(
+            types.Content(role="user", parts=[types.Part.from_text(text=request.message)])
+        )
+        response = llm.generate_content(
+            contents=formatted_history,
             config=types.GenerateContentConfig(
                 system_instruction="You are a friendly AI assistant with perfect session memory. Always pay attention to the user's past messages in this conversation.",
                 temperature=0.7
             ),
-            history=formatted_history
         )
-
-        # Step C: Naya message bhejna aur jawab lena
-        response = chat.send_message(request.message)
 
         return {"reply": response.text}
 

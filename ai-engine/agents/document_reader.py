@@ -2,11 +2,11 @@
 
 from fastapi import APIRouter
 from pydantic import BaseModel
-from google import genai
 from google.genai import types
 
+import llm
+
 router = APIRouter()
-client = genai.Client()
 
 # Request mein hum Context (Paragraph) aur Question dono mangenge
 class DocumentRequest(BaseModel):
@@ -26,8 +26,7 @@ def read_and_answer(request: DocumentRequest):
         # Context aur question ko combine kar rahe hain
         combined_prompt = f"SOURCE DOCUMENT:\n{request.document_text}\n\nQUESTION:\n{request.question}"
 
-        response = client.models.generate_content(
-            model='gemini-3.6-flash',
+        response = llm.generate_content(
             contents=combined_prompt,
             config=types.GenerateContentConfig(
                 system_instruction=sys_prompt,

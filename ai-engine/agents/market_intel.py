@@ -4,11 +4,11 @@ import json
 from fastapi import APIRouter
 from pydantic import BaseModel, Field
 from typing import List
-from google import genai
 from google.genai import types
 
+import llm
+
 router = APIRouter()
-client = genai.Client()
 
 # ==========================================
 # THE ENTERPRISE SCHEMA (Dashboard ka Blueprint)
@@ -40,8 +40,7 @@ def generate_market_intel(request: IntelRequest):
         Analyze the requested company/startup and provide a comprehensive, highly accurate market intelligence report.
         You must STRICTLY return the data in the requested JSON format. Be objective and data-driven."""
 
-        response = client.models.generate_content(
-            model='gemini-3.6-flash',
+        response = llm.generate_content(
             contents=f"Generate a market intelligence report for: {request.company}",
             config=types.GenerateContentConfig(
                 response_mime_type="application/json",

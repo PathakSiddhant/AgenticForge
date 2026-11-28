@@ -4,11 +4,11 @@ import json
 from fastapi import APIRouter
 from pydantic import BaseModel, Field
 from typing import List
-from google import genai
 from google.genai import types
 
+import llm
+
 router = APIRouter()
-client = genai.Client()
 
 # ==========================================
 # ENTERPRISE SCHEMA: Raw Script Generation
@@ -45,8 +45,7 @@ def generate_script(request: ScriptRequest):
 
         combined_content = f"TOPIC: {request.core_topic}\nSTARTING HOOK: {request.approved_hook}\nTARGET LENGTH: {request.target_length_minutes} minutes\nCREATOR VIBE: {request.creator_vibe}"
 
-        response = client.models.generate_content(
-            model='gemini-3.6-flash',
+        response = llm.generate_content(
             contents=combined_content,
             config=types.GenerateContentConfig(
                 response_mime_type="application/json",

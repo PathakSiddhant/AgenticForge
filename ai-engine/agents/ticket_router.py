@@ -3,11 +3,11 @@
 import json
 from fastapi import APIRouter
 from pydantic import BaseModel, Field
-from google import genai
 from google.genai import types
 
+import llm
+
 router = APIRouter()
-client = genai.Client()
 
 # ==========================================
 # ENTERPRISE SCHEMA: Ticket Routing
@@ -37,8 +37,7 @@ def route_ticket(request: TicketRequest):
 
         combined_content = f"INCOMING CUSTOMER MESSAGE:\n{request.customer_message}"
 
-        response = client.models.generate_content(
-            model='gemini-3.6-flash',
+        response = llm.generate_content(
             contents=combined_content,
             config=types.GenerateContentConfig(
                 response_mime_type="application/json",

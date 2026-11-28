@@ -4,13 +4,11 @@ import smtplib
 import urllib.parse 
 from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
-import google.generativeai as genai
 from dotenv import load_dotenv
 
-load_dotenv()
+import llm
 
-# Gemini configure karna for Warm Leads
-genai.configure(api_key=os.getenv("GEMINI_API_KEY"))
+load_dotenv()
 
 def generate_warm_lead_content(lead_name, pain_point, budget):
     """
@@ -32,8 +30,7 @@ def generate_warm_lead_content(lead_name, pain_point, budget):
     6. Return ONLY the HTML formatted text using <p> tags. No markdown code blocks like ```html.
     """
     try:
-        model = genai.GenerativeModel('gemini-3.6-flash')
-        response = model.generate_content(prompt)
+        response = llm.generate_content(prompt)
         content = response.text.strip()
         # Clean markdown if Gemini adds it
         if content.startswith("```html"):

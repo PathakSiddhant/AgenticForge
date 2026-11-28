@@ -5,14 +5,12 @@ import email
 from email.header import decode_header
 import json
 import requests
-import google.generativeai as genai
 from dotenv import load_dotenv
+
+import llm
 
 # Env variables load karna
 load_dotenv()
-
-# Gemini Setup
-genai.configure(api_key=os.getenv("GEMINI_API_KEY"))
 
 # Email Credentials
 IMAP_SERVER = "imap.gmail.com"
@@ -29,6 +27,14 @@ def is_automated_bot(sender_email):
     for domain in bad_domains:
         if domain in sender_lower: return True
     return False
+
+def is_bulk_mail(msg):
+    """Newsletters and auto replies say so in their headers, so they never need an AI call."""
+    if msg.get("List-Unsubscribe") or msg.get("List-Id"):
+        return True
+    if (msg.get("Precedence") or "").strip().lower() in ("bulk", "list", "junk"):
+        return True
+    return (msg.get("Auto-Submitted") or "no").strip().lower() != "no"
 
 def extract_lead_from_email(email_body, sender_name, sender_email):
     """Uses Gemini as an Autonomous Triage Agent to classify AND extract data."""
@@ -68,8 +74,7 @@ def extract_lead_from_email(email_body, sender_name, sender_email):
     """
     
     try:
-        model = genai.GenerativeModel('gemini-3.6-flash')
-        response = model.generate_content(prompt)
+        response = llm.generate_content(prompt, models=llm.background_models())
         text = response.text.strip()
         
         if text.startswith("```json"):
@@ -83,6 +88,8 @@ def extract_lead_from_email(email_body, sender_name, sender_email):
         return None
 
 def check_inbox():
+    if not EMAIL_ACCOUNT or not EMAIL_PASSWORD:
+        return
     try:
         mail = imaplib.IMAP4_SSL(IMAP_SERVER)
         mail.login(EMAIL_ACCOUNT, EMAIL_PASSWORD)
@@ -122,8 +129,8 @@ def check_inbox():
                     else:
                         body = msg.get_payload(decode=True).decode()
 
-                    # 🌟 Smart Pre-filter (Only block hardcoded bots)
-                    if is_automated_bot(sender_email):
+                    # 🌟 Smart Pre-filter (Only block hardcoded bots and bulk mail)
+                    if is_automated_bot(sender_email) or is_bulk_mail(msg):
                         print(f"⏭️ [System Filter] Skipped automated bot email from: {sender_email}")
                         continue
 
@@ -140,7 +147,9 @@ def check_inbox():
                         print(f"🤖 [AI Extractor] Brilliant! Valid Lead Parsed: {lead_data['name']} - {lead_data['pain_point']}")
                         
                         try:
-                            api_res = requests.post("http://127.0.0.1:8000/api/leads/submit", json=lead_data)
+                            # PORT is set by Render and by start-demo.ps1; 8001 is the local default.
+                            own_api = f"http://127.0.0.1:{os.getenv('PORT', '8001')}"
+                            api_res = requests.post(f"{own_api}/api/leads/submit", json=lead_data, timeout=90)
                             if api_res.status_code == 200:
                                 print(f"🚀 [Success] Email lead injected into CRM and automated reply sent!")
                             else:

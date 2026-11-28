@@ -4,11 +4,11 @@ import json
 from fastapi import APIRouter
 from pydantic import BaseModel, Field
 from typing import List, Dict
-from google import genai
 from google.genai import types
 
+import llm
+
 router = APIRouter()
-client = genai.Client()
 
 # ==========================================
 # ENTERPRISE SCHEMA: Travel Itinerary
@@ -56,8 +56,7 @@ def generate_itinerary(request: TravelRequest):
 
         combined_content = f"DESTINATION: {request.destination}\nDAYS: {request.days}\nBUDGET LEVEL: {request.budget_level}\nVIBE: {request.vibe}"
 
-        response = client.models.generate_content(
-            model='gemini-3.6-flash',
+        response = llm.generate_content(
             contents=combined_content,
             config=types.GenerateContentConfig(
                 response_mime_type="application/json",
