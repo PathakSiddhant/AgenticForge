@@ -170,7 +170,16 @@ Patient Entry (3 channels)
 - **Agentic pattern**: Gemini receives typed tool declarations and decides what to call. No `if "book" in message` logic.
 - **Resilient AI access**: free tier quotas are per model, so every call walks a chain of models and skips exhausted or overloaded ones.
 - **Language mirroring**: the app detects Hindi, Hinglish or English per message and tells the model which to use.
-- **Admin dashboard** (Next.js): live calendar that refreshes on its own, walk-in booking, edit and delete, doctor filter, all as a parallel CRUD path with no AI involvement.
+- **Front desk interface** (Next.js): opens on a command center, with the agent's work visible as it happens. The booking tools stay a parallel CRUD path with no AI involvement.
+
+#### The front desk interface:
+- **Command center**: a live diagram of patients, the agent, its tools and the records it changes. The path of the latest request lights up, with a replay button. Next to it are the next patients, a live feed of what the agent did, and the load for the next 7 days.
+- **Schedule**: every doctor against every half hour slot, grouped by department, with a "now" line. Click an empty cell to book it, click an appointment to edit it.
+- **Appointments**: search by name, phone, doctor or reason, filter by date range, status and department, export what is on screen as CSV.
+- **Insights**: appointments per day, load by department, a weekday by hour heatmap and the status mix. Hover or focus any mark for its numbers.
+- **Receptionist console** (press `A`): chat with a step by step trace of each tool the agent used, a voice call tab (natural voice through Vapi, free browser voice as the fallback) and a WhatsApp tab with a QR code and the join message.
+- Times are always shown in IST, the layout works from a phone to a wide desktop in light and dark, and motion respects the reduced motion setting.
+- The feed behind the command center is `GET /api/mediforge/activity`. It is kept in memory, starts empty after a restart and never holds message text or full phone numbers.
 
 ---
 
@@ -402,6 +411,7 @@ AgenticForge/
 │   ├── db.py                           # PostgreSQL connection (psycopg2)
 │   ├── main.py                         # FastAPI app + all route registration
 │   ├── llm.py                          # Gemini gateway with model fallback
+│   ├── activity.py                     # In-memory feed of what the MediForge agent did
 │   ├── seed_db.py                      # Seeds demo leads and meetings (LeadForge)
 │   ├── utils.py                        # FPDF2 PDF gen + Twilio WhatsApp sender
 │   └── requirements.txt
@@ -411,7 +421,7 @@ AgenticForge/
 │       ├── app/
 │       │   ├── workflows/
 │       │   │   ├── leadforge/          # LeadForge CRM dashboard
-│       │   │   └── mediforge/          # MediForge HQ (calendar + AI chat)
+│       │   │   └── mediforge/          # MediForge front desk (uses components/mediforge/)
 │       │   ├── book-call/              # RAG SDR chatbot (lead-specific)
 │       │   ├── dashboard/              # Main agent hub
 │       │   ├── sales/                  # 3 sales agents
@@ -642,7 +652,8 @@ Quick reference — all variables across both services:
 
 | Method | Endpoint | Description |
 |---|---|---|
-| `POST` | `/api/mediforge/chat` | Send message to AI receptionist |
+| `POST` | `/api/mediforge/chat` | Send message to AI receptionist (returns the reply, the booking and the steps taken) |
+| `GET` | `/api/mediforge/activity` | Live feed of what the receptionist and the front desk did |
 | `GET` | `/api/mediforge/appointments` | Fetch all appointments |
 | `POST` | `/api/mediforge/appointments/manual` | Manual walk-in booking |
 | `PUT` | `/api/mediforge/appointments/{apt_id}` | Edit appointment |
