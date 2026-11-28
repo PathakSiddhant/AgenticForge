@@ -26,6 +26,7 @@
 
 - [What is AgenticForge?](#-what-is-agenticforge)
 - [Live Demo](#-live-demo)
+- [Run it for a demo](#-run-it-for-a-demo)
 - [Enterprise Workflows](#-enterprise-workflows-flagship-features)
   - [LeadForge AI SDR](#1--leadforge-ai-sdr--the-relentless-revenue-engine)
   - [MediForge Receptionist](#2--mediforge-ai-receptionist--the-hospital-front-desk-reimagined)
@@ -56,7 +57,7 @@ The platform has two distinct layers:
 - **LeadForge**: A full sales pipeline that captures leads from a web form *and* a live Gmail inbox, scores them with AI, sends personalized emails, and lets a RAG-powered SDR chatbot book meetings — all without a human touching anything.
 - **MediForge**: A hospital receptionist agent with voice (Vapi.ai), WhatsApp (Twilio), and text interfaces that books appointments via agentic function calling, generates PDF appointment slips, and sends them via WhatsApp — 24/7.
 
-**2. 27 Micro-Agents** — A library of standalone AI agents across 8 industry verticals, each powered by Gemini 2.5 Flash with structured JSON output schemas. These agents cover everything from resume screening to freight optimization to viral hook generation.
+**2. 27 Micro-Agents**: A library of standalone AI agents across 8 industry verticals, each powered by Gemini (with automatic fallback between models) and structured JSON output schemas. These agents cover everything from resume screening to freight optimization to viral hook generation.
 
 > This project was built as a 3rd-year CS student to explore agentic AI patterns, RAG pipelines, function calling, and full-stack deployment — and to have something genuinely impressive to show.
 
@@ -71,6 +72,20 @@ The platform has two distinct layers:
 | 📄 API Docs (Swagger) | [agenticforge.onrender.com/docs](https://agenticforge.onrender.com/docs) |
 
 > **Note:** The backend is hosted on Render's free tier and may take 30–60 seconds to wake up on the first request. This is expected.
+
+---
+
+## ▶️ Run it for a demo
+
+On Windows, with `ai-engine/.env` and `web-app/.env.local` filled in:
+
+1. Double click `start-demo.cmd` (or run `.\start-demo.ps1 -Check`). It checks the services, installs what is missing, builds the website if it changed, starts both servers and opens MediForge. Add `-NoEmail` to keep the Gmail listener off.
+2. Fill the calendar for the next seven days: `ai-engine\venv\Scripts\python ai-engine\scripts\seed_mediforge_demo.py --apply`. Remove the samples later with `--clear`.
+3. A few minutes before presenting the deployed version, run `ai-engine\venv\Scripts\python ai-engine\scripts\preflight.py --live`. It wakes the Render server, which sleeps when unused.
+4. WhatsApp: send the sandbox join code from the demo phone (membership lapses after 3 days).
+5. Voice: Vapi is used when it is configured and funded. Otherwise the Voice Call tab uses the free speech features of Chrome or Edge.
+
+The local build needs a few GB of free memory, so close heavy applications first.
 
 ---
 
@@ -91,7 +106,7 @@ Lead Entry (2 sources)
               ↓
     Gemini Extractor (messy email → structured JSON)
               ↓
-    AI Lead Scorer (Gemini 2.5 Flash)
+    AI Lead Scorer (Gemini)
     ├── Score 0–100 based on: budget, timeline, company size, pain point
     ├── Hot (75+)  → Direct meeting CTA email
     ├── Warm (40–74) → Hyper-personalized AI nurture email
@@ -119,50 +134,49 @@ Lead Entry (2 sources)
 
 ### 2. 🏥 MediForge AI Receptionist — *The Hospital Front-Desk, Reimagined*
 
-MediForge is a conversational AI hospital receptionist that operates across three independent channels: text chat, WhatsApp, and voice calls. It books appointments, handles reschedules, cancellations, and lookups — all through agentic function calling.
+MediForge is a conversational AI hospital receptionist that operates across three independent channels: text chat, WhatsApp, and voice calls. It books, reschedules, cancels and looks up appointments through agentic function calling.
 
 #### How the full flow works:
 
 ```
 Patient Entry (3 channels)
-    ├── Text Chat    → POST /api/mediforge/chat
-    ├── WhatsApp     → POST /api/whatsapp (Twilio webhook → TwiML response)
-    └── Voice Call   → Vapi.ai SDK → POST /api/vapi/webhook (manual tool dispatch)
+    ├── Web chat     → POST /api/mediforge/chat
+    ├── Voice (web)  → Browser speech recognition → the same chat endpoint → spoken reply
+    ├── WhatsApp     → POST /api/whatsapp (Twilio webhook, slow replies sent afterwards)
+    └── Vapi call    → Vapi.ai SDK → POST /api/vapi/webhook (tool calls only)
               ↓
-    Time Guard (Python code level)
-    └── IST timezone check: if >4 PM + "aaj/today" → inject hidden "closed" instruction
+    Prompt built per message (Python)
+    └── Live IST date, next 8 days, reply language, "closed after 4 PM" guard
               ↓
-    Gemini 2.5 Flash — MediForgeReceptionist class
-    ├── System prompt: today's date, hospital hours, 6 specialties, language mirror rule
-    ├── enable_automatic_function_calling = True
-    └── tools = [check_availability, book_appointment, lookup_appointment, cancel_appointment]
+    MediForgeReceptionist → Gemini through llm.py
+    ├── Model chain: 3.5 Flash-Lite → 3.1 Flash-Lite → 3.6 Flash → 3.8 Flash
+    ├── Tool loop run by the app, so a retried model call never books twice
+    └── Tools: check_availability, book_appointment, lookup_appointment,
+               cancel_appointment, reschedule_appointment
               ↓
-    AI autonomously decides which tool(s) to call
-    ├── check_availability(specialty, date)
-    │       └── IST buffer: now + 30 min > slot_time → skip
-    │       └── Max 2 patients per 30-min slot rule
-    ├── book_appointment(name, phone, specialty, date, time, symptoms)
-    │       └── DB INSERT → FPDF2 PDF generated → Twilio WhatsApp sent
-    ├── lookup_appointment(phone) → JOIN query → returns existing appointment
-    └── cancel_appointment(phone) → hard DELETE from appointments table
+    Rules enforced in code, not left to the model
+    ├── Real departments, valid slots, no past times, 30 minute buffer today
+    ├── Max 2 patients per doctor per 30 minute slot
+    ├── Same booking twice returns the existing one
+    └── Reschedule moves the appointment in one database transaction
               ↓
-    Post-booking pipeline (inside book_appointment)
-    ├── FPDF2 → A4 PDF with MRN, slot, doctor, pre-visit instructions
-    ├── Saved to /static/MF-Booking-{phone}.pdf (served via FastAPI StaticFiles)
-    └── Twilio → WhatsApp message + PDF URL → patient's phone
+    Post booking pipeline
+    ├── FPDF2 → A4 slip with MRN, slot, doctor and pre-visit instructions
+    ├── Served from /static/ (random file name) and linked in the web chat
+    └── Twilio → WhatsApp message with the PDF; the AI only says it was sent if it was
 ```
 
 #### Key technical decisions:
-- **Agentic pattern** — Gemini is given Python functions as tools; it decides what to call. Zero hardcoded `if "book" in message` logic.
-- **Language mirroring** — System prompt instructs AI to reply in the patient's language (Hindi, Hinglish, English). One prompt, multilingual behavior.
-- **Voice path is architecturally separate** — Vapi.ai handles NLU for voice; the backend only receives tool-call JSON and dispatches manually via `if/elif`. Gemini is not involved in the voice path.
-- **Admin dashboard** (Next.js) — Full calendar view, manual walk-in booking modal, edit/delete, doctor filter — all as a parallel CRUD path with no AI involvement.
+- **Agentic pattern**: Gemini receives typed tool declarations and decides what to call. No `if "book" in message` logic.
+- **Resilient AI access**: free tier quotas are per model, so every call walks a chain of models and skips exhausted or overloaded ones.
+- **Language mirroring**: the app detects Hindi, Hinglish or English per message and tells the model which to use.
+- **Admin dashboard** (Next.js): live calendar that refreshes on its own, walk-in booking, edit and delete, doctor filter, all as a parallel CRUD path with no AI involvement.
 
 ---
 
 ## 🤖 27 Production-Ready Micro-Agents
 
-Each agent is a standalone FastAPI endpoint powered by Gemini 2.5 Flash with a strict Pydantic response schema. All return structured JSON — no raw text parsing.
+Each agent is a standalone FastAPI endpoint powered by Gemini with a strict Pydantic response schema. All return structured JSON, with no raw text parsing.
 
 | Category | Agent | What it does |
 |---|---|---|
@@ -203,7 +217,7 @@ Each agent is a standalone FastAPI endpoint powered by Gemini 2.5 Flash with a s
 | Technology | Purpose |
 |---|---|
 | **FastAPI** | REST API framework — async, fast, auto Swagger docs |
-| **Gemini 2.5 Flash** | Primary LLM for all agents (Google GenAI SDK) |
+| **Gemini** | All agents go through `llm.py`: 3.5 Flash-Lite first, with fallback to other Flash models (Google GenAI SDK) |
 | **Gemini Embedding 001** | Text vectorization for RAG pipeline |
 | **Pinecone** | Vector database — stores AgenticForge knowledge base |
 | **PostgreSQL (Neon)** | Serverless relational DB — leads, meetings, appointments, doctors |
@@ -263,7 +277,7 @@ Each agent is a standalone FastAPI endpoint powered by Gemini 2.5 Flash with a s
 │  └─────────────────────────────────────────────────────┘     │
 │                                                               │
 │  ┌────────────────────┐   ┌──────────────────────────────┐   │
-│  │  Background Thread │   │  Gemini 2.5 Flash            │   │
+│  │  Background Thread │   │  Gemini via llm.py           │   │
 │  │  Gmail IMAP poll   │   │  (all agents + scoring)      │   │
 │  │  every 15 seconds  │   │  Structured JSON output      │   │
 │  └────────────────────┘   └──────────────────────────────┘   │
@@ -377,6 +391,8 @@ AgenticForge/
 │   │
 │   ├── scripts/
 │   │   ├── ingest_data.py              # Vectorizes knowledge → Pinecone
+│   │   ├── preflight.py                # Pre demo health check
+│   │   ├── seed_mediforge_demo.py      # Sample appointments for the next 7 days
 │   │   └── test_models.py              # Agent testing scripts
 │   │
 │   ├── services/
@@ -385,7 +401,8 @@ AgenticForge/
 │   │
 │   ├── db.py                           # PostgreSQL connection (psycopg2)
 │   ├── main.py                         # FastAPI app + all route registration
-│   ├── seed_db.py                      # Seeds 15 doctors + 40 demo appointments
+│   ├── llm.py                          # Gemini gateway with model fallback
+│   ├── seed_db.py                      # Seeds demo leads and meetings (LeadForge)
 │   ├── utils.py                        # FPDF2 PDF gen + Twilio WhatsApp sender
 │   └── requirements.txt
 │
@@ -435,7 +452,7 @@ You will also need API keys for the following services:
 
 | Service | Purpose | Free Tier? |
 |---|---|---|
-| [Google AI Studio](https://aistudio.google.com) | Gemini 2.5 Flash + Embedding | ✅ Yes |
+| [Google AI Studio](https://aistudio.google.com) | Gemini + Embedding | ✅ Yes |
 | [Pinecone](https://pinecone.io) | Vector DB for RAG | ✅ Yes (1 index) |
 | [Neon](https://neon.tech) | Serverless PostgreSQL | ✅ Yes |
 | [Clerk](https://clerk.com) | Authentication | ✅ Yes |
@@ -488,26 +505,32 @@ PINECONE_API_KEY=your_pinecone_api_key_here
 
 # Gmail (LeadForge email pipeline)
 SENDER_EMAIL=your_gmail@gmail.com
-SENDER_PASSWORD=your_gmail_app_password   # NOT your real password — use App Password
+SENDER_PASSWORD=your_gmail_app_password   # NOT your real password. Use an App Password
 
 # Twilio (MediForge WhatsApp)
 TWILIO_ACCOUNT_SID=ACxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
 TWILIO_AUTH_TOKEN=your_twilio_auth_token
 TWILIO_WHATSAPP_NUMBER=whatsapp:+14155238886
 
-# Base URL (for PDF static file serving)
-BASE_URL=http://localhost:8000
+# Base URL (for PDF static file serving). Render sets its own automatically.
+BASE_URL=http://localhost:8001
+
+# Optional: stop the Gmail listener (saves AI quota during a demo)
+ENABLE_EMAIL_LISTENER=true
 ```
+
+All optional settings are listed in `ai-engine/.env.example`.
 
 > **Gmail App Password:** Go to your Google Account → Security → 2-Step Verification → App Passwords → Generate one for "Mail". Use that as `SENDER_PASSWORD`.
 
-**Step 5 — Initialize the database**
+**Step 5: Add demo data (optional)**
 
 ```bash
-python seed_db.py
+python scripts/seed_mediforge_demo.py --apply   # MediForge appointments for the next 7 days
+python seed_db.py                               # LeadForge demo leads and meetings
 ```
 
-This seeds 15 doctors across 6 specialties and 40 demo appointments into your Neon database.
+Both expect the tables to exist already, including the `doctors` table.
 
 **Step 6 — Ingest knowledge base into Pinecone** *(for LeadForge RAG)*
 
@@ -517,14 +540,14 @@ python scripts/ingest_data.py
 
 This vectorizes the 4 knowledge files in `knowledge/` and pushes them to your Pinecone index.
 
-**Step 7 — Run the backend**
+**Step 7: Run the backend**
 
 ```bash
-uvicorn main:app --reload --port 8000
+uvicorn main:app --reload --port 8001
 ```
 
-The API will be live at `http://localhost:8000`
-Swagger docs at `http://localhost:8000/docs`
+The API will be live at `http://localhost:8001` (it must match `NEXT_PUBLIC_API_URL` in the frontend).
+Swagger docs at `http://localhost:8001/docs`
 
 ---
 
@@ -547,6 +570,9 @@ npm install
 Create a `.env.local` file inside `web-app/`:
 
 ```env
+# Backend address
+NEXT_PUBLIC_API_URL=http://localhost:8001
+
 # Clerk Authentication
 NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY=pk_test_xxxxxxxxxxxxxxxx
 CLERK_SECRET_KEY=sk_test_xxxxxxxxxxxxxxxx
@@ -556,7 +582,7 @@ NEXT_PUBLIC_CLERK_SIGN_UP_URL=/sign-up
 # PostgreSQL (Neon — same DB as backend)
 DATABASE_URL=postgresql://user:password@host/dbname?sslmode=require
 
-# Vapi.ai Voice (MediForge)
+# Vapi.ai Voice (MediForge, optional: browser voice is used without it)
 NEXT_PUBLIC_VAPI_PUBLIC_KEY=your_vapi_public_key
 NEXT_PUBLIC_VAPI_ASSISTANT_ID=your_vapi_assistant_id
 ```
@@ -585,7 +611,9 @@ Quick reference — all variables across both services:
 | `TWILIO_ACCOUNT_SID` | Backend | ⚠️ | Twilio SID (MediForge WhatsApp) |
 | `TWILIO_AUTH_TOKEN` | Backend | ⚠️ | Twilio auth token |
 | `TWILIO_WHATSAPP_NUMBER` | Backend | ⚠️ | Twilio sandbox number |
-| `BASE_URL` | Backend | ✅ | Backend base URL for PDF links |
+| `BASE_URL` | Backend | ⚠️ | Public backend address for PDF links (local runs) |
+| `ENABLE_EMAIL_LISTENER` | Backend | ⚠️ | `false` stops the Gmail listener |
+| `NEXT_PUBLIC_API_URL` | Frontend | ✅ | Address of the backend |
 | `NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY` | Frontend | ✅ | Clerk public key |
 | `CLERK_SECRET_KEY` | Frontend | ✅ | Clerk secret key |
 | `NEXT_PUBLIC_VAPI_PUBLIC_KEY` | Frontend | ⚠️ | Vapi.ai public key |
@@ -667,7 +695,7 @@ Building AgenticForge as a 3rd-year CS student taught me things no classroom cov
 
 **Agentic AI Patterns**
 - The difference between a chatbot and an agent — function calling, tool dispatch, autonomous decision-making
-- Why `enable_automatic_function_calling=True` is powerful but requires careful system prompt engineering
+- Why an app should run the tool loop itself: a retried model call must never book twice
 - How to use Pydantic schemas to enforce structured JSON output from LLMs (eliminating unreliable regex parsing)
 
 **RAG Pipelines in Production**
