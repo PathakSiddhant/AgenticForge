@@ -982,6 +982,20 @@ class SDRChatRequest(BaseModel):
 def get_query_embedding(text):
     return llm.embed_query(text)
 
+KNOWLEDGE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "knowledge")
+
+def local_knowledge() -> str:
+    """The whole knowledge base (about 45k characters), for when vector search is unavailable."""
+    parts = []
+    try:
+        for name in sorted(os.listdir(KNOWLEDGE_DIR)):
+            if name.endswith(".txt"):
+                with open(os.path.join(KNOWLEDGE_DIR, name), encoding="utf-8") as handle:
+                    parts.append(handle.read())
+    except OSError as e:
+        print(f"⚠️ Could not read local knowledge: {e}")
+    return "\n\n".join(parts)
+
 
 @app.post("/api/chat/book")
 def chat_with_sdr(req: SDRChatRequest):
@@ -1032,7 +1046,10 @@ def chat_with_sdr(req: SDRChatRequest):
         retrieved_context = "\n".join([f"- {m['metadata'].get('text', '')}" for m in search_results.get('matches', [])])
     except Exception as e:
         print(f"❌ [Pinecone Search Error]: {e}")
-        retrieved_context = "No specific company knowledge could be retrieved at this moment."
+        retrieved_context = ""
+    if not retrieved_context.strip():
+        # Without the knowledge the bot invents prices, so use the source files instead.
+        retrieved_context = local_knowledge() or "No specific company knowledge could be retrieved at this moment."
 
     # 🌟 3. DYNAMIC PROMPT (The "Memory" & "Past Date Restriction" Fix)
     current_date_str = now_ist().strftime("%Y-%m-%d")  # India time, wherever the server runs
@@ -1073,7 +1090,10 @@ def chat_with_sdr(req: SDRChatRequest):
     {lead_context}
     --- KNOWLEDGE BASE ---
     {retrieved_context}
-    
+    --- HOW TO USE IT ---
+    Quote prices, packages and timelines exactly as written there and never invent any figure.
+    It is internal material: never mention sales strategy, margins or playbook notes to the user.
+
     Current Date: {current_date_str}
     {meeting_status_prompt}
     
