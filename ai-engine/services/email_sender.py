@@ -56,7 +56,9 @@ def send_confirmation_email(lead_id, lead_name, lead_email, ai_status, budget, t
     if ai_status == "Hot":
         # 🌟 MAGIC LINK GENERATOR
         safe_name = urllib.parse.quote(lead_name)
-        magic_link = f"http://localhost:3000/book-call?lead_id={lead_id}&name={safe_name}"
+        # Leads open this on their own devices, so it must be a public address.
+        website = (os.getenv("FRONTEND_URL") or "https://agentic-forge.vercel.app").rstrip("/")
+        magic_link = f"{website}/book-call?lead_id={lead_id}&name={safe_name}"
 
         next_step = f"""
         <div style="background-color: #e0f2fe; border-left: 4px solid #0284c7; padding: 20px; margin: 25px 0; border-radius: 6px;">

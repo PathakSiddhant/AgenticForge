@@ -883,6 +883,8 @@ def export_leads_excel(start_date: str, end_date: str):
             headers=headers
         )
         
+    except HTTPException:
+        raise  # "no leads in this range" stays a 404
     except Exception as e:
         print(f"❌ Excel Export Error: {e}")
         raise HTTPException(status_code=500, detail=str(e))
@@ -905,9 +907,9 @@ def export_ai_memo(start_date: str, end_date: str):
             WHERE DATE(created_at) >= %s AND DATE(created_at) <= %s
         """, (start_date, end_date))
         
-        columns = [desc[0] for desc in cur.description]
-        leads_data = [dict(zip(columns, row)) for row in cur.fetchall()]
-        
+        # Rows already arrive as dictionaries (RealDictCursor).
+        leads_data = [dict(row) for row in cur.fetchall()]
+
         if not leads_data:
             raise HTTPException(status_code=404, detail="No leads found to analyze.")
 
@@ -946,6 +948,8 @@ def export_ai_memo(start_date: str, end_date: str):
         
         return PlainTextResponse(memo_text, headers=headers, media_type="text/markdown")
         
+    except HTTPException:
+        raise
     except Exception as e:
         print(f"❌ AI Memo Error: {e}")
         raise HTTPException(status_code=500, detail=str(e))
