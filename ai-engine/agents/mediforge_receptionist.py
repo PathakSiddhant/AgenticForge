@@ -11,11 +11,13 @@ that a booking which already happened is always reported to the patient.
 import re
 import threading
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta, timezone
+from time import monotonic
 
 from google.genai import types
 
+import activity
 import llm
 from db import get_db_connection
 from utils import generate_appointment_pdf, send_formatted_whatsapp_ticket
@@ -269,6 +271,28 @@ def _one_upcoming(cur, phone: str, on_date: str, pick_soonest: bool) -> dict:
 class ToolResult:
     message: str                  # read by the model (or spoken by Vapi)
     booking: dict | None = None   # set only when the appointment book changed
+    detail: str = ""              # one line for the dashboard, without phone numbers
+    ok: bool = True
+
+
+# What each tool is called on the dashboard: (kind, done, not done)
+TOOL_LABELS = {
+    "check_availability": ("check", "Checked open slots", "Could not check slots"),
+    "book_appointment": ("book", "Booked an appointment", "Did not book"),
+    "lookup_appointment": ("lookup", "Looked up a patient", "Could not look up"),
+    "cancel_appointment": ("cancel", "Cancelled an appointment", "Did not cancel"),
+    "reschedule_appointment": ("reschedule", "Moved an appointment", "Did not move"),
+}
+
+
+def _short_day(value: date) -> str:
+    return activity.short_day(value)
+
+
+def _reason(problem: str) -> str:
+    """The first sentence of a refusal, without the instructions meant for the model."""
+    text = problem.removeprefix("FAILED:").strip()
+    return re.split(r"(?<=[.?!])\s", text)[0]
 
 
 def _deliver_ticket(patient: str, phone: str, doctor: str, department: str, when: datetime) -> tuple[str | None, bool, str]:
@@ -305,6 +329,7 @@ def _booking_result(action: str, appointment_id: int, patient: str, phone: str,
     return ToolResult(
         message=(f"SUCCESS: Appointment {verb} for {patient} with {doctor} ({department}) on "
                  f"{_pretty_day(when.date())} at {_clock(when.time())}. {notice}"),
+        detail=f"{activity.short_name(patient)} with {doctor}, {_short_day(when.date())} {_clock(when.time())}",
         booking={
             "action": action, "id": appointment_id, "patient": patient, "doctor": doctor,
             "department": department, "date": when.date().isoformat(), "time": _clock(when.time()),
@@ -324,10 +349,13 @@ def check_availability(specialty_category: str = "", target_date: str = "") -> T
     if not slots:
         now = now_ist()
         if day == now.date() and now.hour >= SAME_DAY_CLOSES_AT:
-            return ToolResult("Same-day booking is closed for today. Offer tomorrow.")
-        return ToolResult(f"No {specialty} slots are left on {day}. Offer another day.")
+            return ToolResult("Same-day booking is closed for today. Offer tomorrow.",
+                              detail=f"{specialty}: same-day booking is closed")
+        return ToolResult(f"No {specialty} slots are left on {day}. Offer another day.",
+                          detail=f"{specialty}, {_short_day(day)}: fully booked")
     return ToolResult(
-        f"Open {specialty} slots on {_pretty_day(day)} ({day}): {', '.join(slots)}. Doctors: {doctors}."
+        f"Open {specialty} slots on {_pretty_day(day)} ({day}): {', '.join(slots)}. Doctors: {doctors}.",
+        detail=f"{specialty}, {_short_day(day)}: {len(slots)} open",
     )
 
 
@@ -346,7 +374,8 @@ def book_appointment(patient_name: str = "", patient_phone: str = "", specialty_
         same = [r for r in _appointments_for(cur, phone)
                 if r["appointment_date"] == when and r["patient_name"].lower() == name.lower()]
         if same:
-            return ToolResult(f"SUCCESS: This appointment already exists, nothing new was booked: {_describe(same[0])}.")
+            return ToolResult(f"SUCCESS: This appointment already exists, nothing new was booked: {_describe(same[0])}.",
+                              detail=f"{activity.short_name(name)} already has this slot")
         doctor = _pick_doctor(cur, specialty, when, preferred_doctor)
         cur.execute(
             """
@@ -366,11 +395,14 @@ def lookup_appointment(patient_phone: str = "") -> ToolResult:
     with _database() as cur:
         upcoming = _appointments_for(cur, phone)
         past = [] if upcoming else _appointments_for(cur, phone, upcoming=False)
+    ending = f"Number ending {phone[-4:]}"
     if upcoming:
-        return ToolResult("FOUND upcoming: " + "; ".join(map(_describe, upcoming)) + ".")
+        return ToolResult("FOUND upcoming: " + "; ".join(map(_describe, upcoming)) + ".",
+                          detail=f"{ending}: {len(upcoming)} upcoming")
     if past:
-        return ToolResult(f"No upcoming appointment for this number. The most recent one was {_describe(past[0])}.")
-    return ToolResult("No appointment found for this phone number.")
+        return ToolResult(f"No upcoming appointment for this number. The most recent one was {_describe(past[0])}.",
+                          detail=f"{ending}: nothing upcoming")
+    return ToolResult("No appointment found for this phone number.", detail=f"{ending}: no record")
 
 
 def cancel_appointment(patient_phone: str = "", appointment_date: str = "", pick_soonest: bool = False) -> ToolResult:
@@ -382,6 +414,7 @@ def cancel_appointment(patient_phone: str = "", appointment_date: str = "", pick
     when = row["appointment_date"]
     return ToolResult(
         message=f"SUCCESS: Cancelled the appointment of {_describe(row)}.",
+        detail=f"{activity.short_name(row['patient_name'])} with {row['doctor']}, {_short_day(when.date())} {_clock(when.time())}",
         booking={
             "action": "cancelled", "id": row["id"], "patient": row["patient_name"], "doctor": row["doctor"],
             "department": row["specialty"], "date": when.date().isoformat(), "time": _clock(when.time()),
@@ -399,7 +432,8 @@ def reschedule_appointment(patient_phone: str = "", new_date: str = "", new_time
     with _database() as cur:
         row = _one_upcoming(cur, phone, current_date, pick_soonest)
         if row["appointment_date"] == when:
-            return ToolResult(f"The appointment is already at that time: {_describe(row)}.")
+            return ToolResult(f"The appointment is already at that time: {_describe(row)}.",
+                              detail="Already at that time")
         doctor = _pick_doctor(cur, row["specialty"], when, row["doctor"])
         cur.execute(
             "UPDATE appointments SET doctor_id = %s, appointment_date = %s, status = 'Scheduled' WHERE id = %s",
@@ -418,20 +452,41 @@ TOOLS = {
 }
 
 
-def run_tool(name: str, arguments: dict, **options) -> ToolResult:
-    """Runs one tool and always answers with a result, never an exception."""
+def run_tool(name: str, arguments: dict, channel: str | None = None, **options) -> ToolResult:
+    """Runs one tool and always answers with a result, never an exception. When a
+    channel is given, the action also appears on the dashboard's activity feed."""
     tool = TOOLS.get(name)
     if tool is None:
-        return ToolResult(f"FAILED: Unknown tool '{name}'.")
+        return ToolResult(f"FAILED: Unknown tool '{name}'.", ok=False, detail="Unknown tool")
     accepted = tool.__code__.co_varnames[: tool.__code__.co_argcount]
     kwargs = {k: v for k, v in {**(arguments or {}), **options}.items() if k in accepted and v is not None}
+    started = monotonic()
     try:
-        return tool(**kwargs)
+        result = tool(**kwargs)
     except ToolProblem as problem:
-        return ToolResult(str(problem))
+        result = ToolResult(str(problem), ok=False, detail=_reason(str(problem)))
     except Exception as error:
         print(f"[MediForge] Tool {name} crashed: {type(error).__name__}: {error}")
-        return ToolResult("FAILED: A system error occurred. Apologise and ask the patient to try again shortly.")
+        result = ToolResult("FAILED: A system error occurred. Apologise and ask the patient to try again shortly.",
+                            ok=False, detail="System error")
+    if channel:
+        for step in action_steps(name, result, round((monotonic() - started) * 1000)):
+            activity.record(channel=channel, **step)
+    return result
+
+
+def action_steps(name: str, result: ToolResult, ms: int) -> list[dict]:
+    """The dashboard view of one tool run: the action, then the PDF and WhatsApp it caused."""
+    kind, done, not_done = TOOL_LABELS[name]
+    steps = [{"kind": kind, "title": done if result.ok else not_done, "detail": result.detail, "ok": result.ok, "ms": ms}]
+    booking = result.booking
+    if result.ok and booking and booking["action"] != "cancelled":
+        if booking.get("slip_url"):
+            steps.append({"kind": "slip", "title": "Created the PDF slip", "detail": "", "ok": True, "ms": None})
+        sent = booking.get("whatsapp_sent", False)
+        steps.append({"kind": "notify", "title": "Sent the WhatsApp ticket" if sent else "WhatsApp ticket not sent",
+                      "detail": "", "ok": sent, "ms": None})
+    return steps
 
 
 def _declaration(name: str, description: str, required: list[str], **fields: str) -> types.FunctionDeclaration:
@@ -580,6 +635,9 @@ class ChatReply:
     reply: str
     ok: bool = True
     booking: dict | None = None   # the last change made to the appointment book
+    steps: list = field(default_factory=list)   # what the agent did, in order
+    model: str | None = None
+    ms: int = 0
 
 
 def _plain_text(text: str) -> str:
@@ -617,7 +675,15 @@ class MediForgeReceptionist:
 
     def chat(self, user_message: str, channel: str = "web") -> ChatReply:
         with self._lock:
-            return self._turn(user_message, channel)
+            started = monotonic()
+            activity.record("message", channel, "Patient message received")
+            answer = self._turn(user_message, channel)
+            answer.ms = round((monotonic() - started) * 1000)
+            activity.record(
+                "reply", channel, "Answered the patient" if answer.ok else "Could not answer",
+                detail=answer.model or "", ok=answer.ok, ms=answer.ms,
+            )
+            return answer
 
     def _turn(self, user_message: str, channel: str) -> ChatReply:
         print(f"\n[Patient/{channel}] {user_message}")
@@ -627,7 +693,7 @@ class MediForgeReceptionist:
             automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
         )
         turn = [types.Content(role="user", parts=[types.Part.from_text(text=user_message)])]
-        booking, model, text, empty_replies = None, None, "", 0
+        booking, model, text, empty_replies, steps = None, None, "", 0, []
 
         try:
             for _ in range(MAX_TOOL_ROUNDS):
@@ -642,7 +708,10 @@ class MediForgeReceptionist:
                     turn.append(content)
                     answers = []
                     for call in calls:
-                        result = run_tool(call.name, dict(call.args or {}))
+                        tool_started = monotonic()
+                        result = run_tool(call.name, dict(call.args or {}), channel=channel)
+                        if call.name in TOOL_LABELS:
+                            steps += action_steps(call.name, result, round((monotonic() - tool_started) * 1000))
                         booking = result.booking or booking
                         answers.append(types.Part(function_response=types.FunctionResponse(
                             id=call.id, name=call.name, response={"result": result.message},
@@ -662,7 +731,7 @@ class MediForgeReceptionist:
                 return ChatReply(
                     "Sorry, I am having trouble reaching the booking assistant right now. "
                     "Please send that again in a minute.",
-                    ok=False,
+                    ok=False, steps=steps,
                 )
 
         if not text:
@@ -670,9 +739,10 @@ class MediForgeReceptionist:
                 text = _confirmation(booking)
                 turn.append(types.Content(role="model", parts=[types.Part.from_text(text=text)]))
             else:
-                return ChatReply("Sorry, I did not catch that. Could you say it another way?", ok=False)
+                return ChatReply("Sorry, I did not catch that. Could you say it another way?",
+                                 ok=False, steps=steps, model=model)
 
         self.history = _trim(self.history + turn)
         reply = _plain_text(text)
         print(f"[MediForge AI/{model}] {reply}")
-        return ChatReply(reply, booking=booking)
+        return ChatReply(reply, booking=booking, steps=steps, model=model)

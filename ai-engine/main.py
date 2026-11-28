@@ -32,6 +32,7 @@ from dotenv import load_dotenv
 from typing import Literal, Optional
 
 # Import Local Modules
+import activity
 import llm
 from db import get_db_connection
 from utils import STATIC_DIR, send_whatsapp_text, split_message
@@ -304,9 +305,15 @@ def mediforge_chat(request: ChatRequest):
     except Exception as e:
         print(f"❌ MediForge Chat Error: {type(e).__name__}: {e}")
         return {"reply": "Sorry, something went wrong on our side. Please try again.", "ok": False,
-                "appointments_changed": False, "booking": None}
+                "appointments_changed": False, "booking": None, "steps": [], "model": None, "ms": 0}
     return {"reply": result.reply, "ok": result.ok,
-            "appointments_changed": result.booking is not None, "booking": result.booking}
+            "appointments_changed": result.booking is not None, "booking": result.booking,
+            "steps": result.steps, "model": result.model, "ms": result.ms}
+
+# Live feed of what the receptionist and the front desk have done
+@app.get("/api/mediforge/activity")
+def mediforge_activity(limit: int = 40):
+    return {"boot": activity.BOOT_ID, "events": activity.recent(max(1, min(limit, 120)))}
 
 # 4. Endpoint: Fetch Live Appointments for Dashboard
 @app.get("/api/mediforge/appointments")
@@ -362,6 +369,8 @@ def create_manual_appointment(booking: ManualBooking):
         """, (booking.patient_name, booking.stored_phone(), booking.doctor_id, full_datetime, booking.status, booking.notes or ""))
 
         conn.commit()
+        activity.record("book", "dashboard", "Booked at the front desk",
+                        f"{activity.short_name(booking.patient_name)}, {activity.short_day(booking.date)} {booking.time}")
         return {"status": "success"}
     except Exception as e:
         print(f"DB Error: {e}")
@@ -392,6 +401,8 @@ def update_appointment(apt_id: int, booking: ManualBooking):
             WHERE id=%s
         """, (booking.patient_name, booking.stored_phone(), booking.doctor_id, full_datetime, booking.status, booking.notes or "", apt_id))
         conn.commit()
+        activity.record("update", "dashboard", "Updated an appointment",
+                        f"{activity.short_name(booking.patient_name)}: {booking.status}, {activity.short_day(booking.date)} {booking.time}")
         return {"status": "success"}
     except Exception as e:
         print(f"DB Error: {e}")
@@ -406,8 +417,11 @@ def delete_appointment(apt_id: int):
     if not conn: return {"status": "error", "message": "DB Connection Failed"}
     try:
         cur = conn.cursor()
-        cur.execute("DELETE FROM appointments WHERE id=%s", (apt_id,))
+        cur.execute("DELETE FROM appointments WHERE id=%s RETURNING patient_name", (apt_id,))
+        removed = cur.fetchone()
         conn.commit()
+        if removed:
+            activity.record("cancel", "dashboard", "Removed an appointment", activity.short_name(removed["patient_name"]))
         return {"status": "success"}
     except Exception as e:
         print(f"DB Error: {e}")
@@ -492,7 +506,9 @@ async def vapi_webhook(request: Request):
             if function_name == "book_appointment":
                 arguments.setdefault("symptoms", "Voice Consultation")
             # A caller cannot pick from a list, so act on their soonest appointment.
-            outcome = await run_in_threadpool(run_tool, function_name, arguments, pick_soonest=True)
+            call_type = str((message.get("call") or {}).get("type") or "")
+            channel = "phone" if "phone" in call_type.lower() else "voice"
+            outcome = await run_in_threadpool(run_tool, function_name, arguments, channel, pick_soonest=True)
             # Vapi expects each result as a single line of text.
             results.append({"toolCallId": tool_call.get("id"), "result": " ".join(outcome.message.split())})
         return {"results": results}
