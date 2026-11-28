@@ -427,7 +427,14 @@ export default function MediForgeDashboard() {
   const browserVoice = useBrowserVoice(handleUtterance);
 
   // Leaving the page hangs up a premium call; the browser voice hook cleans up itself.
-  useEffect(() => () => vapiRef.current?.stop(), []);
+  useEffect(() => () => void vapiRef.current?.stop(), []);
+
+  const hangUpPremium = () => {
+    const call = vapiRef.current;
+    vapiRef.current = null;
+    call?.stop();
+    setCallStatus("inactive");
+  };
 
   const toggleVoiceCall = async () => {
     if (browserVoice.state !== "idle") {
@@ -435,8 +442,7 @@ export default function MediForgeDashboard() {
       return;
     }
     if (callStatus === "active" || callStatus === "connecting") {
-      vapiRef.current?.stop();
-      setCallStatus("inactive");
+      hangUpPremium();
       setTimeout(fetchData, 2000);
       return;
     }
@@ -447,21 +453,16 @@ export default function MediForgeDashboard() {
     }
 
     setCallStatus("connecting");
+    let vapi: VapiInstance | undefined;
     let connected = false;
-    let gaveUp = false;
+    let problem: unknown;
     // A premium call that cannot start (no credit, bad settings) hands over to the free voice.
-    const failed = (payload: unknown) => {
-      if (gaveUp) return;
-      if (connected) {
-        toast.error("The voice call was interrupted.", TOAST);
-        return;
-      }
-      gaveUp = true;
+    const switchToFreeVoice = () => {
+      // Nothing to do if the call got through, or the caller has already hung up.
+      if (connected || vapiBroken.current || (vapi && vapiRef.current !== vapi)) return;
       vapiBroken.current = true;
-      vapiRef.current?.stop();
-      vapiRef.current = null;
-      setCallStatus("inactive");
-      const detail = voiceErrorMessage(payload);
+      hangUpPremium();
+      const detail = voiceErrorMessage(problem);
       const reason = /wallet balance/i.test(detail)
         ? "the voice account has no credit"
         : detail.replace(/[.\s]+$/, "").slice(0, 140);
@@ -470,26 +471,42 @@ export default function MediForgeDashboard() {
     };
     try {
       const Vapi = (await import("@vapi-ai/web")).default;
-      const vapi = new Vapi(VAPI_PUBLIC_KEY) as unknown as VapiInstance;
-      vapiRef.current = vapi;
-      vapi.on("call-start", () => {
+      const call = new Vapi(VAPI_PUBLIC_KEY) as unknown as VapiInstance;
+      vapi = call;
+      vapiRef.current = call;
+      call.on("call-start", () => {
         connected = true;
         setCallStatus("active");
       });
-      vapi.on("call-end", () => {
+      call.on("call-end", () => {
         setCallStatus("inactive");
         fetchData();
       });
-      vapi.on("error", failed);
-      await vapi.start(VAPI_ASSISTANT_ID);
+      call.on("error", (payload) => {
+        console.warn("Vapi:", payload);
+        problem = payload;
+        // Only the connection itself matters: audio processing warnings are harmless.
+        if ((payload as { type?: string } | undefined)?.type !== "daily-error") return;
+        if (!connected) return switchToFreeVoice();
+        // A normal hang up from the other side arrives this way too, followed by "call-end".
+        if (/meeting has ended/i.test(voiceErrorMessage(payload))) return;
+        toast.error("The voice call was interrupted.", TOAST);
+        hangUpPremium();
+      });
+      if (!(await call.start(VAPI_ASSISTANT_ID))) switchToFreeVoice();
     } catch (error) {
       console.warn("Vapi Error:", error);
-      failed(error);
+      problem = error;
+      switchToFreeVoice();
     }
   };
 
+  // Closing the widget releases the microphone and stops a paid call from running unseen.
   const toggleWidget = () => {
-    if (isSimulatorOpen) browserVoice.stop();
+    if (isSimulatorOpen) {
+      browserVoice.stop();
+      hangUpPremium();
+    }
     setIsSimulatorOpen(!isSimulatorOpen);
   };
 
